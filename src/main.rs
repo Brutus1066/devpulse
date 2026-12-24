@@ -1,205 +1,182 @@
-//! devpulse — Take the pulse of your dev environment.
-//!
-//! Entry point: Windows VT bootstrap, CLI parsing, subcommand dispatch,
-//! TUI dashboard launch, and exit code mapping.
-//! All logic lives in feature modules.
+//! devpulse: checks a dev machine from one program.
 
 mod cli;
 mod convert;
 mod doctor;
 mod env;
-mod error;
+mod git;
 mod http;
 mod ports;
+mod run;
 mod sweep;
+mod text;
 mod tui;
-mod utils;
 
-use std::io::{IsTerminal, Write};
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
+use anyhow::{Result, bail};
 use clap::{CommandFactory, Parser};
-use clap_complete::generate;
-use colored::Colorize;
+use serde::Serialize;
 
-use cli::{Cli, ColorChoice, Commands};
+use cli::{Cli, Command};
+use text::{Text, Tone};
+
+const FINE: u8 = 0;
+const FOUND: u8 = 1;
+const COULD_NOT: u8 = 2;
 
 fn main() -> ExitCode {
-    // Enable ANSI color support in Windows legacy consoles (PowerShell 5.1 / conhost)
-    #[cfg(windows)]
-    {
-        colored::control::set_virtual_terminal(true).ok();
-    }
-
-    // Check if we should launch the TUI (no args or just "tui")
-    let raw_args: Vec<String> = wild::args_os()
-        .map(|a| a.to_string_lossy().to_string())
-        .collect();
-
-    // Launch TUI if: no subcommand args, or explicit "tui" subcommand
-    // Only if stdin is connected to a real terminal (not piped/redirected)
-    let is_tty = std::io::stdin().is_terminal();
-    if is_tty
-        && (raw_args.len() <= 1
-            || (raw_args.len() == 2 && raw_args[1].eq_ignore_ascii_case("tui")))
-    {
-        match tui::run() {
-            Ok(()) => return ExitCode::SUCCESS,
-            Err(e) => {
-                let _ = writeln!(std::io::stderr(), "{} TUI error: {e}", "error:".red().bold());
-                return ExitCode::FAILURE;
-            }
-        }
-    }
-
-    // Parse CLI using wild::args_os() for Windows glob expansion
-    let cli = Cli::parse_from(wild::args_os());
-
-    // Apply color settings based on --color flag and NO_COLOR env var
+    let cli = Cli::parse();
     match cli.color {
-        ColorChoice::Never => colored::control::set_override(false),
-        ColorChoice::Always => colored::control::set_override(true),
-        ColorChoice::Auto => {
-            if std::env::var_os("NO_COLOR").is_some() {
-                colored::control::set_override(false);
-            }
-        }
+        clap::ColorChoice::Auto => anstream::ColorChoice::Auto,
+        clap::ColorChoice::Always => anstream::ColorChoice::Always,
+        clap::ColorChoice::Never => anstream::ColorChoice::Never,
     }
-
-    // Dispatch to the appropriate subcommand handler
-    let command = match cli.command {
-        Some(cmd) => cmd,
-        None => {
-            // No subcommand: launch TUI if terminal, else show help
-            if std::io::stdin().is_terminal() {
-                match tui::run() {
-                    Ok(()) => return ExitCode::SUCCESS,
-                    Err(e) => {
-                        let _ = writeln!(std::io::stderr(), "{} TUI error: {e}", "error:".red().bold());
-                        return ExitCode::FAILURE;
-                    }
-                }
-            } else {
-                // Non-interactive: print help
-                Cli::command().print_help().ok();
-                println!();
-                return ExitCode::SUCCESS;
-            }
-        }
-    };
-
-    let result = match command {
-        Commands::Http {
-            url,
-            method,
-            headers,
-            data,
-        } => {
-            http::run(&url, &method, &headers, &data, cli.json).map_err(error::DevpulseError::Http)
-        }
-
-        Commands::Sweep {
-            path,
-            yes,
-            min_size,
-        } => sweep::run(path.as_deref(), yes, &min_size, cli.json)
-            .map_err(error::DevpulseError::Sweep),
-
-        Commands::Doctor => doctor::run(cli.json).map_err(error::DevpulseError::Doctor),
-
-        Commands::Ports { port, scan_range } => {
-            // If --scan-range is provided, run the range scan and display results
-            if let Some(ref range) = scan_range {
-                if let Some((start_str, end_str)) = range.split_once('-') {
-                    match (start_str.trim().parse::<u16>(), end_str.trim().parse::<u16>()) {
-                        (Ok(start), Ok(end)) if start <= end => {
-                            let results = ports::scan_range("127.0.0.1", start, end);
-                            let open: Vec<_> = results.iter().filter(|e| e.open).collect();
-                            if cli.json {
-                                let json_str = serde_json::to_string_pretty(&results)
-                                    .unwrap_or_else(|_| "[]".to_string());
-                                println!("{json_str}");
-                            } else {
-                                println!();
-                                println!(
-                                    "  {} {} {} {} {}-{}",
-                                    "devpulse".bold(),
-                                    "──".dimmed(),
-                                    "Port Range Scan".bold(),
-                                    "──".dimmed(),
-                                    start,
-                                    end
-                                );
-                                println!();
-                                if open.is_empty() {
-                                    println!("  No open ports found in range {start}-{end}.");
-                                } else {
-                                    println!(
-                                        "  {:<8} {:<16} {:<10} {}",
-                                        "Port".bold(),
-                                        "Service".bold(),
-                                        "Latency".bold(),
-                                        "Banner".bold()
-                                    );
-                                    println!("  {}", "─".repeat(65).dimmed());
-                                    for e in &open {
-                                        let lat = e.latency_ms.map(|ms| format!("{ms}ms")).unwrap_or_default();
-                                        let banner = e.banner.as_deref().unwrap_or("");
-                                        println!(
-                                            "  {:<8} {:<16} {:<10} {}",
-                                            e.port.to_string().bold().white(),
-                                            e.service.green(),
-                                            lat.dimmed(),
-                                            banner.dimmed()
-                                        );
-                                    }
-                                }
-                                println!();
-                                println!(
-                                    "  {} open / {} scanned",
-                                    open.len().to_string().bold().green(),
-                                    results.len().to_string().bold()
-                                );
-                                println!();
-                            }
-                            Ok(())
-                        }
-                        _ => Err(error::DevpulseError::Ports(ports::PortsError::CommandFailed(
-                            format!("Invalid range: {range} — use START-END (e.g., 1-1024)"),
-                        ))),
-                    }
-                } else {
-                    Err(error::DevpulseError::Ports(ports::PortsError::CommandFailed(
-                        format!("Invalid range format: {range} — use START-END (e.g., 1-1024)"),
-                    )))
-                }
-            } else {
-                ports::run(port, cli.json).map_err(error::DevpulseError::Ports)
-            }
-        }
-
-        Commands::Env { filter } => {
-            env::run(filter.as_deref(), cli.json).map_err(error::DevpulseError::Env)
-        }
-
-        Commands::Convert { input, to, from, output } => {
-            convert::run(&input, &to, from.as_deref(), output.as_deref(), cli.json)
-                .map_err(error::DevpulseError::Convert)
-        }
-
-        Commands::Completions { shell } => {
-            let mut cmd = Cli::command();
-            generate(shell, &mut cmd, "devpulse", &mut std::io::stdout());
-            Ok(())
-        }
-    };
-
-    // Map errors to stderr output and non-zero exit code
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
+    .write_global();
+    match run(cli) {
+        Ok(code) => ExitCode::from(code),
+        // Someone closed the pipe, as `head` does. That is not a mistake.
+        Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) => ExitCode::SUCCESS,
         Err(e) => {
-            let _ = writeln!(std::io::stderr(), "{} {e}", "error:".red().bold());
-            ExitCode::FAILURE
+            let mut t = Text::default();
+            t.line([(Tone::Bad, "error: ".to_owned()), (Tone::Plain, format!("{e:#}"))]);
+            let _ = t.write(&mut anstream::stderr());
+            ExitCode::from(COULD_NOT)
         }
     }
+}
+
+/// Prints a report, or the data behind it.
+fn show(json: bool, data: &impl Serialize, report: impl FnOnce() -> Text) -> Result<()> {
+    if json {
+        let mut out = io::stdout().lock();
+        serde_json::to_writer_pretty(&mut out, data).map_err(io::Error::from)?;
+        writeln!(out)?;
+    } else {
+        report().write(&mut anstream::stdout())?;
+    }
+    Ok(())
+}
+
+fn run(cli: Cli) -> Result<u8> {
+    let json = cli.json;
+    let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let Some(command) = cli.command else {
+        if terminal && !json {
+            tui::run()?;
+        } else {
+            Cli::command().print_help()?;
+        }
+        return Ok(FINE);
+    };
+    match command {
+        Command::Doctor { need } => {
+            let checks = doctor::collect(&need);
+            show(json, &checks, || doctor::report(&checks))?;
+            Ok(if doctor::failed(&checks) { FOUND } else { FINE })
+        }
+        Command::Ports { port, scan_range } => {
+            let mut list = ports::list()?;
+            if let Some(port) = port {
+                list.retain(|p| p.port == port);
+            }
+            if let Some((first, last)) = scan_range {
+                list.retain(|p| (first..=last).contains(&p.port));
+            }
+            let none = list.is_empty();
+            let list = if scan_range.is_some() { ports::probe(list) } else { ports::unprobed(list) };
+            show(json, &list, || ports::report(&list))?;
+            Ok(if none && port.is_some() { FOUND } else { FINE })
+        }
+        Command::Env { section } => {
+            let report = env::collect(section, &std::env::current_dir()?);
+            show(json, &report, || env::report(&report))?;
+            Ok(FINE)
+        }
+        Command::Sweep { path, yes, min_size } => {
+            let found = sweep::scan(&path, min_size)?;
+            show(json, &found, || sweep::report(&found))?;
+            let complete = found.unreadable.is_empty();
+            let deleted = if found.entries.is_empty() || json {
+                true
+            } else if yes {
+                delete(&found.entries, (0..found.entries.len()).collect())?
+            } else if terminal {
+                ask_and_delete(&found.entries)?
+            } else {
+                true
+            };
+            Ok(if complete && deleted { FINE } else { COULD_NOT })
+        }
+        Command::Http { url, method, headers, data, follow } => {
+            let outcome = http::fetch(&http::Request { url, method, headers, data, follow })?;
+            show(json, &outcome, || http::report(&outcome))?;
+            Ok(FINE)
+        }
+        Command::Convert { input, to, from, output, force } => {
+            let mut done = convert::convert(&input, from, to)?;
+            if let Some(path) = &output {
+                convert::save(path, &done.output, force)?;
+                done.output_path = Some(path.display().to_string());
+            }
+            if json {
+                show(true, &done, Text::default)?;
+            } else if let Some(path) = &done.output_path {
+                let mut t = Text::default();
+                t.line([(Tone::Plain, format!("Wrote {path}"))]);
+                t.write(&mut anstream::stderr())?;
+            } else {
+                // Exactly the converted file, so that it can be sent on with > or |.
+                io::stdout().lock().write_all(done.output.as_bytes())?;
+            }
+            Ok(FINE)
+        }
+        Command::Tui => {
+            if !terminal {
+                bail!("the dashboard needs a terminal");
+            }
+            tui::run()?;
+            Ok(FINE)
+        }
+        Command::Completions { shell } => {
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "devpulse", &mut script);
+            io::stdout().lock().write_all(&script)?;
+            Ok(FINE)
+        }
+    }
+}
+
+fn ask_and_delete(entries: &[sweep::Entry]) -> Result<bool> {
+    print!("\nDelete which? Numbers such as 1,3, or all. Enter keeps everything: ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    match sweep::choose(&answer, entries.len()) {
+        Ok(picked) => delete(entries, picked),
+        Err(why) => bail!("{why}. Nothing was deleted"),
+    }
+}
+
+/// Returns whether everything picked is gone.
+fn delete(entries: &[sweep::Entry], picked: Vec<usize>) -> Result<bool> {
+    let mut all = true;
+    let mut t = Text::default();
+    t.blank();
+    if picked.is_empty() {
+        t.line([(Tone::Plain, "Nothing was deleted.")]);
+    }
+    for entry in picked.into_iter().map(|i| &entries[i]) {
+        match sweep::delete(entry) {
+            Ok(()) => t.line([(Tone::Good, "deleted  "), (Tone::Plain, &entry.path)]),
+            Err(e) => {
+                all = false;
+                let why = format!("{} ({e:#})", entry.path);
+                t.line([(Tone::Bad, "failed   "), (Tone::Plain, &why)]);
+            }
+        }
+    }
+    t.write(&mut anstream::stdout())?;
+    Ok(all)
 }

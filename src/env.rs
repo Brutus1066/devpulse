@@ -1,746 +1,502 @@
-//! Developer environment variable inspector and PATH analyzer.
-//!
-//! Analyzes PATH entries (missing dirs, duplicates, tool locations),
-//! shows dev tool environment variables, proxy settings, CI detection,
-//! and `.env` file discovery with basic validation.
+//! PATH, developer variables, `.env` files, git settings and SSH keys.
 
 use std::collections::BTreeMap;
-use std::io;
-use std::path::Path;
-use std::process::Command;
-use std::time::SystemTime;
+use std::path::{Path, PathBuf};
 
+use clap::ValueEnum;
+use data_encoding::BASE64;
+use serde::Serialize;
 use walkdir::WalkDir;
 
-use colored::Colorize;
-use serde::Serialize;
-use thiserror::Error;
+use crate::text::{Text, Tone, pad};
+use crate::{convert, git, run};
 
-/// Errors specific to the env module.
-#[derive(Error, Debug)]
-pub enum EnvError {
-    /// IO error
-    #[error("IO error: {0}")]
-    Io(#[from] io::Error),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Section {
+    Path,
+    #[value(alias = "dev")]
+    Vars,
+    Proxy,
+    Ci,
+    #[value(alias = ".env")]
+    Dotenv,
+    Git,
+    Ssh,
 }
 
-/// A single PATH entry with analysis.
 #[derive(Debug, Serialize)]
 pub struct PathEntry {
-    /// 1-based index
     pub index: usize,
-    /// The raw path string
     pub path: String,
-    /// Whether the directory exists
     pub exists: bool,
-    /// If a duplicate, index of the first occurrence
     pub duplicate_of: Option<usize>,
-    /// Tools found in this directory
     pub tools: Vec<String>,
 }
 
-/// A discovered `.env` file with metadata.
 #[derive(Debug, Serialize)]
-pub struct DotenvFile {
-    /// Path to the .env file
+pub struct Dotenv {
     pub path: String,
-    /// Number of key=value pairs found
     pub key_count: usize,
-    /// Whether the file is gitignored (heuristic)
     pub gitignored: bool,
-    /// Keys that look like secrets (contain PASSWORD, SECRET, TOKEN, KEY, API)
+    pub git: git::State,
+    /// Names only, never values.
     pub sensitive_keys: Vec<String>,
+    /// Why it could not be read.
+    pub problem: Option<String>,
 }
 
-/// Git configuration key-value pair.
-#[derive(Debug, Serialize, Clone)]
-pub struct GitConfigEntry {
-    /// Config key (e.g., "user.name")
-    pub key: String,
-    /// Config value (None if not set)
-    pub value: Option<String>,
-    /// Warning message if misconfigured
-    pub warning: Option<String>,
+impl Dotenv {
+    /// Secrets that are in the repository, or one `git add .` away from it.
+    fn at_risk(&self) -> bool {
+        matches!(self.git, git::State::Tracked | git::State::NotIgnored) && !self.sensitive_keys.is_empty()
+    }
 }
 
-/// SSH key file metadata.
-#[derive(Debug, Serialize, Clone)]
-pub struct SshKeyInfo {
-    /// Filename (e.g., "id_ed25519.pub")
-    pub filename: String,
-    /// Key type (RSA, ED25519, ECDSA, DSA, etc.)
-    pub key_type: String,
-    /// Key size in bits (from comment or heuristic)
-    pub bits: Option<u32>,
-    /// Age in days since file was last modified
-    pub age_days: Option<u64>,
-    /// Warning if key is weak or old
-    pub warning: Option<String>,
-}
-
-/// Full environment analysis result.
 #[derive(Debug, Serialize)]
-pub struct EnvReport {
-    /// PATH entries with analysis
-    pub path_entries: Vec<PathEntry>,
-    /// Number of PATH issues (missing/duplicate)
-    pub path_issues: usize,
-    /// Dev tool environment variables (name -> value or null)
-    pub dev_vars: BTreeMap<String, Option<String>>,
-    /// Proxy environment variables
-    pub proxy_vars: BTreeMap<String, Option<String>>,
-    /// Detected CI environment (if any)
-    pub ci_detected: Option<String>,
-    /// Discovered .env files
-    pub dotenv_files: Vec<DotenvFile>,
-    /// Git configuration analysis
-    pub git_config: Vec<GitConfigEntry>,
-    /// SSH key audit results
-    pub ssh_keys: Vec<SshKeyInfo>,
+pub struct Setting {
+    pub key: String,
+    pub value: Option<String>,
+    pub warning: Option<String>,
 }
 
-/// Common developer tools to look for in PATH directories.
-const COMMON_TOOLS: &[&str] = &[
-    "git", "node", "npm", "python", "python3", "cargo", "rustc", "docker", "java", "go", "code",
-    "vim", "nvim",
-];
-
-/// Dev-relevant environment variable names to report.
-const DEV_VARS: &[&str] = &[
-    "CARGO_HOME",
-    "RUSTUP_HOME",
-    "GOPATH",
-    "GOROOT",
-    "JAVA_HOME",
-    "NODE_PATH",
-    "VIRTUAL_ENV",
-    "CONDA_DEFAULT_ENV",
-    "EDITOR",
-    "VISUAL",
-];
-
-/// Proxy-related environment variable names.
-const PROXY_VARS: &[&str] = &[
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "NO_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "no_proxy",
-    "all_proxy",
-];
-
-/// CI environment indicator variables.
-const CI_VARS: &[(&str, &str)] = &[
-    ("GITHUB_ACTIONS", "GitHub Actions"),
-    ("GITLAB_CI", "GitLab CI"),
-    ("JENKINS_URL", "Jenkins"),
-    ("TF_BUILD", "Azure DevOps"),
-    ("CIRCLECI", "CircleCI"),
-    ("TRAVIS", "Travis CI"),
-    ("CI", "Generic CI"),
-];
-
-/// Get the platform-specific PATH separator.
-fn path_separator() -> char {
-    if cfg!(windows) {
-        ';'
-    } else {
-        ':'
-    }
+#[derive(Debug, Serialize)]
+pub struct SshKey {
+    pub filename: String,
+    pub key_type: String,
+    pub bits: Option<u32>,
+    pub warning: Option<String>,
 }
 
-/// Check if a common tool executable exists in a directory.
-fn find_tools_in_dir(dir: &Path) -> Vec<String> {
-    let mut found = Vec::new();
-    if !dir.is_dir() {
-        return found;
-    }
+/// Sections that were not asked for are left out.
+#[derive(Debug, Default, Serialize)]
+pub struct Report {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_entries: Option<Vec<PathEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_issues: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dev_vars: Option<BTreeMap<String, Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_vars: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ci_detected: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dotenv_files: Option<Vec<Dotenv>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_config: Option<Vec<Setting>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_keys: Option<Vec<SshKey>>,
+}
 
-    for tool in COMMON_TOOLS {
-        // Check both bare name and .exe on Windows
-        let candidates = if cfg!(windows) {
-            vec![
-                format!("{tool}.exe"),
-                format!("{tool}.cmd"),
-                format!("{tool}.bat"),
-                tool.to_string(),
-            ]
+pub fn collect(only: Option<Section>, folder: &Path) -> Report {
+    let wants = |s| only.is_none_or(|o| o == s);
+    let mut r = Report::default();
+    if wants(Section::Path) {
+        let entries = path_entries(&std::env::var_os("PATH").unwrap_or_default());
+        r.path_issues = Some(entries.iter().filter(|e| !e.exists || e.duplicate_of.is_some()).count());
+        r.path_entries = Some(entries);
+    }
+    if wants(Section::Vars) {
+        let shell = if cfg!(windows) { "COMSPEC" } else { "SHELL" };
+        let names = [
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "GOPATH",
+            "GOROOT",
+            "JAVA_HOME",
+            "NODE_PATH",
+            "VIRTUAL_ENV",
+            "CONDA_DEFAULT_ENV",
+            "EDITOR",
+            "VISUAL",
+            shell,
+        ];
+        r.dev_vars = Some(names.iter().map(|n| (n.to_string(), var(n))).collect());
+    }
+    if wants(Section::Proxy) {
+        let names = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+        // Windows does not tell the two spellings apart.
+        let names = names.iter().flat_map(|n| {
+            let lower = (!cfg!(windows)).then(|| n.to_lowercase());
+            [Some(n.to_string()), lower].into_iter().flatten()
+        });
+        r.proxy_vars = Some(names.filter_map(|n| var(&n).map(|v| (n, hide_login(&v)))).collect());
+    }
+    if wants(Section::Ci) {
+        const CI: [(&str, &str); 7] = [
+            ("GITHUB_ACTIONS", "GitHub Actions"),
+            ("GITLAB_CI", "GitLab CI"),
+            ("JENKINS_URL", "Jenkins"),
+            ("TF_BUILD", "Azure DevOps"),
+            ("CIRCLECI", "CircleCI"),
+            ("TRAVIS", "Travis CI"),
+            ("CI", "CI"),
+        ];
+        let set = |n: &str| var(n).is_some_and(|v| !matches!(v.as_str(), "" | "false" | "0"));
+        r.ci_detected = Some(CI.iter().find(|(n, _)| set(n)).map(|(_, name)| name.to_string()));
+    }
+    if wants(Section::Dotenv) {
+        r.dotenv_files = Some(dotenv_files(folder));
+    }
+    if wants(Section::Git) {
+        r.git_config = Some(git_settings(folder));
+    }
+    if wants(Section::Ssh) {
+        r.ssh_keys = Some(ssh_keys());
+    }
+    r
+}
+
+fn var(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+}
+
+/// `http://me:secret@proxy:8080` becomes `http://***@proxy:8080`.
+fn hide_login(value: &str) -> String {
+    let hide = |one: &str| {
+        let (scheme, rest) = one.split_once("://").map_or(("", one), |(s, r)| (s, r));
+        // A password may hold an unescaped / or @, so everything up to the last @ goes.
+        match rest.rsplit_once('@') {
+            Some((_, host)) if scheme.is_empty() => format!("***@{host}"),
+            Some((_, host)) => format!("{scheme}://***@{host}"),
+            None => one.to_owned(),
+        }
+    };
+    hide(value)
+}
+
+fn path_entries(path: &std::ffi::OsStr) -> Vec<PathEntry> {
+    const TOOLS: [&str; 13] = ["git", "node", "npm", "python", "python3", "cargo", "rustc", "docker", "java", "go", "code", "vim", "nvim"];
+    let mut entries: Vec<PathEntry> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for dir in std::env::split_paths(path) {
+        // A stray semicolon means nothing on Windows. Elsewhere it is the current folder.
+        if cfg!(windows) && dir.as_os_str().is_empty() {
+            continue;
+        }
+        // Comparing by parts ignores a slash at the end.
+        let same = if cfg!(windows) {
+            PathBuf::from(dir.to_string_lossy().to_lowercase()).components().collect()
         } else {
-            vec![tool.to_string()]
+            dir.components().collect::<PathBuf>()
         };
-
-        for candidate in &candidates {
-            if dir.join(candidate).exists() {
-                found.push(tool.to_string());
-                break;
-            }
-        }
-    }
-
-    found
-}
-
-/// Analyze the full environment.
-fn analyze() -> EnvReport {
-    // Analyze PATH
-    let path_var = std::env::var("PATH").unwrap_or_default();
-    let path_dirs: Vec<&str> = path_var.split(path_separator()).collect();
-
-    let mut path_entries = Vec::new();
-    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-    let mut issues = 0;
-
-    for (i, dir) in path_dirs.iter().enumerate() {
-        let dir_str = dir.to_string();
-        let idx = i + 1;
-        let exists = Path::new(dir).is_dir();
-        // Normalize case for duplicate detection on Windows (case-insensitive FS)
-        // but preserve case-sensitivity on Linux/macOS
-        #[cfg(windows)]
-        let canonical = dir.to_lowercase();
-        #[cfg(not(windows))]
-        let canonical = dir_str.clone();
-
-        let duplicate_of = seen.get(&canonical).copied();
-        if duplicate_of.is_none() {
-            seen.insert(canonical, idx);
-        }
-
-        let tools = if exists {
-            find_tools_in_dir(Path::new(dir))
-        } else {
-            Vec::new()
-        };
-
-        if !exists || duplicate_of.is_some() {
-            issues += 1;
-        }
-
-        path_entries.push(PathEntry {
-            index: idx,
-            path: dir_str,
+        let duplicate_of = seen.iter().position(|s| *s == same).map(|i| i + 1);
+        seen.push(same);
+        let exists = dir.as_os_str().is_empty() || dir.is_dir();
+        let tools = TOOLS.iter().filter(|t| run::find_in(&dir, t).is_some());
+        entries.push(PathEntry {
+            index: entries.len() + 1,
+            path: dir.display().to_string(),
             exists,
             duplicate_of,
-            tools,
+            tools: if exists { tools.map(|t| t.to_string()).collect() } else { Vec::new() },
         });
     }
-
-    // Dev tool variables
-    let mut dev_vars = BTreeMap::new();
-    for &var in DEV_VARS {
-        dev_vars.insert(var.to_string(), std::env::var(var).ok());
-    }
-
-    // Shell/COMSPEC
-    if cfg!(windows) {
-        dev_vars.insert("COMSPEC".to_string(), std::env::var("COMSPEC").ok());
-    } else {
-        dev_vars.insert("SHELL".to_string(), std::env::var("SHELL").ok());
-    }
-
-    // Proxy variables
-    let mut proxy_vars = BTreeMap::new();
-    for &var in PROXY_VARS {
-        let val = std::env::var(var).ok();
-        if val.is_some() {
-            proxy_vars.insert(var.to_string(), val);
-        }
-    }
-
-    // CI detection
-    let ci_detected = CI_VARS
-        .iter()
-        .find(|(var, _)| std::env::var(var).is_ok())
-        .map(|(_, name)| name.to_string());
-
-    // .env file discovery
-    let dotenv_files = scan_dotenv_files();
-
-    // Git configuration analysis
-    let git_config = collect_git_config();
-
-    // SSH key audit
-    let ssh_keys = audit_ssh_keys();
-
-    EnvReport {
-        path_entries,
-        path_issues: issues,
-        dev_vars,
-        proxy_vars,
-        ci_detected,
-        dotenv_files,
-        git_config,
-        ssh_keys,
-    }
+    entries
 }
 
-/// Secret-like patterns in env key names.
-const SENSITIVE_PATTERNS: &[&str] = &[
-    "PASSWORD", "SECRET", "TOKEN", "API_KEY", "APIKEY",
-    "PRIVATE", "CREDENTIAL", "AUTH",
-];
+fn is_secret(key: &str, value: &str) -> bool {
+    let key = key.to_uppercase();
+    let words = ["PASSWORD", "PASSWD", "PASSPHRASE", "SECRET", "TOKEN", "API_KEY", "APIKEY", "PRIVATE_KEY", "ACCESS_KEY", "CREDENTIAL"];
+    let login_in_url = value.split_once("://").is_some_and(|(_, rest)| rest.rsplit_once('@').is_some_and(|(login, _)| login.contains(':')));
+    !value.is_empty() && (words.iter().any(|w| key.contains(w)) || login_in_url)
+}
 
-/// Scan the current directory tree (max 3 levels deep) for .env files.
-fn scan_dotenv_files() -> Vec<DotenvFile> {
-    let cwd = match std::env::current_dir() {
-        Ok(d) => d,
-        Err(_) => return Vec::new(),
-    };
-
-    let dotenv_names: &[&str] = &[
-        ".env", ".env.local", ".env.development", ".env.production",
-        ".env.staging", ".env.test", ".env.example",
-    ];
-
+/// Looks up to three folders deep.
+fn dotenv_files(folder: &Path) -> Vec<Dotenv> {
+    let skip = ["node_modules", "target", ".git", "__pycache__", ".venv", "venv"];
+    let walk = WalkDir::new(folder).max_depth(3).sort_by_file_name().into_iter();
+    let walk = walk.filter_entry(move |e| !(e.file_type().is_dir() && skip.iter().any(|s| e.file_name() == *s)));
     let mut files = Vec::new();
-
-    let walker = WalkDir::new(&cwd)
-        .max_depth(3)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            // Skip hidden dirs (except . prefixed env files) and common large dirs
-            if e.file_type().is_dir() {
-                return !matches!(name.as_ref(), "node_modules" | "target" | ".git" | "__pycache__" | ".venv" | "venv");
-            }
-            true
-        });
-
-    for entry in walker.flatten() {
-        if !entry.file_type().is_file() {
-            continue;
-        }
+    for entry in walk.flatten().filter(|e| e.file_type().is_file()) {
         let name = entry.file_name().to_string_lossy();
-        if !dotenv_names.iter().any(|&n| name == n) {
+        if name != ".env" && !name.starts_with(".env.") {
             continue;
         }
-
-        let path = entry.path();
-        let content = match std::fs::read_to_string(path) {
-            Ok(c) => c,
-            Err(_) => continue,
+        let git = git::state(entry.path());
+        let read = std::fs::read_to_string(entry.path()).map_err(|e| e.to_string());
+        let (pairs, problem) = match read.and_then(|t| convert::parse_dotenv(&t).map_err(|e| e.to_string())) {
+            Ok(pairs) => (pairs, None),
+            Err(e) => (Vec::new(), Some(e)),
         };
-
-        let mut key_count = 0usize;
-        let mut sensitive_keys = Vec::new();
-
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some((key, _)) = trimmed.split_once('=') {
-                let key = key.trim();
-                key_count += 1;
-                let upper = key.to_uppercase();
-                if SENSITIVE_PATTERNS.iter().any(|p| upper.contains(p)) {
-                    sensitive_keys.push(key.to_string());
-                }
-            }
-        }
-
-        // Heuristic: check if a .gitignore in the same or parent dir mentions .env
-        let gitignored = check_gitignored(path);
-
-        files.push(DotenvFile {
-            path: path.display().to_string(),
-            key_count,
-            gitignored,
-            sensitive_keys,
+        // Example files are meant to be shared, with made-up values.
+        let example = ["example", "sample", "template", "dist"].iter().any(|w| name.contains(w));
+        let secret = pairs.iter().filter(|(k, v)| !example && is_secret(k, v));
+        files.push(Dotenv {
+            path: entry.path().strip_prefix(folder).unwrap_or(entry.path()).display().to_string(),
+            key_count: pairs.len(),
+            gitignored: git == git::State::Ignored,
+            git,
+            sensitive_keys: secret.map(|(k, _)| k.clone()).collect(),
+            problem,
         });
     }
-
     files
 }
 
-/// Heuristic check: does a nearby .gitignore mention .env patterns?
-fn check_gitignored(dotenv_path: &Path) -> bool {
-    // Check .gitignore in same directory and parent
-    let candidates = [
-        dotenv_path.parent().map(|p| p.join(".gitignore")),
-        dotenv_path.parent().and_then(|p| p.parent()).map(|p| p.join(".gitignore")),
-    ];
-
-    for candidate in candidates.iter().flatten() {
-        if let Ok(content) = std::fs::read_to_string(candidate) {
-            for line in content.lines() {
-                let l = line.trim();
-                if l == ".env" || l == ".env*" || l == ".env.*" || l == "*.env" {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+fn git_settings(folder: &Path) -> Vec<Setting> {
+    let keys = ["user.name", "user.email", "init.defaultbranch", "core.editor", "core.autocrlf", "commit.gpgsign", "credential.helper"];
+    let Some(settings) = git::settings(folder) else { return Vec::new() };
+    let setting = |key: &&str| {
+        // git writes names in lower case, and the last value wins.
+        let value = settings.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        let needed = key.starts_with("user.") && value.is_none();
+        let warning = needed.then(|| "git needs this before you can commit".to_owned());
+        Setting { key: key.to_string(), value, warning }
+    };
+    keys.iter().map(setting).collect()
 }
 
-/// Git configuration keys to inspect.
-const GIT_CONFIG_KEYS: &[&str] = &[
-    "user.name",
-    "user.email",
-    "commit.gpgsign",
-    "core.editor",
-    "core.autocrlf",
-    "credential.helper",
-    "init.defaultBranch",
-];
-
-/// Collect important git configuration values.
-fn collect_git_config() -> Vec<GitConfigEntry> {
-    GIT_CONFIG_KEYS
-        .iter()
-        .map(|&key| {
-            let value = Command::new("git")
-                .args(["config", "--global", key])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .filter(|s| !s.is_empty());
-
-            let warning = match key {
-                "user.name" if value.is_none() => {
-                    Some("Git user.name not set — commits will have no author name".to_string())
-                }
-                "user.email" if value.is_none() => {
-                    Some("Git user.email not set — commits will have no email".to_string())
-                }
-                "commit.gpgsign" => match &value {
-                    Some(v) if v == "true" => None,
-                    _ => Some("Commits are not GPG-signed".to_string()),
-                },
-                "credential.helper" if value.is_none() => {
-                    Some("No credential helper — may be prompted for passwords".to_string())
-                }
-                _ => None,
-            };
-
-            GitConfigEntry {
-                key: key.to_string(),
-                value,
-                warning,
-            }
-        })
-        .collect()
+fn ssh_folder() -> Option<PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+    Some(Path::new(&home).join(".ssh"))
 }
 
-/// Audit SSH keys in the user's ~/.ssh directory.
-fn audit_ssh_keys() -> Vec<SshKeyInfo> {
-    let ssh_dir = if cfg!(windows) {
-        std::env::var("USERPROFILE")
-            .map(|p| Path::new(&p).join(".ssh"))
-            .ok()
-    } else {
-        std::env::var("HOME")
-            .map(|p| Path::new(&p).join(".ssh"))
-            .ok()
-    };
+pub fn ssh_keys() -> Vec<SshKey> {
+    ssh_folder().map(|f| ssh_keys_in(&f)).unwrap_or_default()
+}
 
-    let ssh_dir = match ssh_dir {
-        Some(d) if d.is_dir() => d,
-        _ => return Vec::new(),
-    };
-
-    let mut keys = Vec::new();
-
-    // Look for .pub files
-    let entries = match std::fs::read_dir(&ssh_dir) {
-        Ok(e) => e,
-        Err(_) => return Vec::new(),
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-
-        if !name.ends_with(".pub") {
-            continue;
-        }
-        // Skip known_hosts, authorized_keys, config, etc.
-        if name == "known_hosts.pub" || name == "authorized_keys.pub" {
-            continue;
-        }
-
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(_) => continue,
+/// Reads the public halves only.
+fn ssh_keys_in(folder: &Path) -> Vec<SshKey> {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let key = |file: std::fs::DirEntry| {
+        let filename = file.file_name().to_string_lossy().into_owned();
+        filename.strip_suffix(".pub")?;
+        let content = std::fs::read_to_string(file.path()).ok()?;
+        let (key_type, bits) = public_key(&content)?;
+        let mut warning = match (key_type, bits) {
+            ("DSA", _) => Some("OpenSSH no longer accepts DSA keys".to_owned()),
+            ("RSA", Some(b)) if b < 3072 => Some(format!("{b} bits is short for RSA; new keys use ed25519 or 3072 and up")),
+            _ => None,
         };
-
-        // Parse: "ssh-rsa AAAA... comment" or "ssh-ed25519 AAAA... comment"
-        let parts: Vec<&str> = content.split_whitespace().collect();
-        if parts.is_empty() {
-            continue;
+        if open_to_others(&file.path().with_extension("")) {
+            warning = Some("others can read the private key, so ssh refuses it: chmod 600".into());
         }
-
-        let key_type_raw = parts[0];
-        let (key_type, bits) = match key_type_raw {
-            "ssh-rsa" => {
-                // Estimate RSA key size from base64-encoded public key length
-                let key_len = parts.get(1).map(|k| k.len()).unwrap_or(0);
-                // Rough heuristic: base64 chars * 6 / 8 ≈ bytes, RSA key ≈ modulus
-                let estimated = match key_len {
-                    0..=200 => 1024u32,
-                    201..=400 => 2048,
-                    401..=600 => 3072,
-                    _ => 4096,
-                };
-                ("RSA".to_string(), Some(estimated))
-            }
-            "ssh-ed25519" => ("ED25519".to_string(), Some(256)),
-            "ecdsa-sha2-nistp256" => ("ECDSA".to_string(), Some(256)),
-            "ecdsa-sha2-nistp384" => ("ECDSA".to_string(), Some(384)),
-            "ecdsa-sha2-nistp521" => ("ECDSA".to_string(), Some(521)),
-            "ssh-dss" => ("DSA".to_string(), Some(1024)),
-            other => (other.to_string(), None),
-        };
-
-        // File age
-        let age_days = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|modified| {
-                SystemTime::now()
-                    .duration_since(modified)
-                    .ok()
-                    .map(|d| d.as_secs() / 86400)
-            });
-
-        // Warnings
-        let mut warnings = Vec::new();
-        if key_type == "DSA" {
-            warnings.push("DSA keys are deprecated and insecure".to_string());
-        }
-        if key_type == "RSA" {
-            if let Some(b) = bits {
-                if b < 3072 {
-                    warnings.push(format!("RSA-{b} is below recommended minimum (3072)"));
-                }
-            }
-        }
-        if let Some(days) = age_days {
-            if days > 730 {
-                warnings.push(format!("Key is {} days old (>2 years) — consider rotating", days));
-            }
-        }
-
-        let warning = if warnings.is_empty() {
-            None
-        } else {
-            Some(warnings.join("; "))
-        };
-
-        keys.push(SshKeyInfo {
-            filename: name,
-            key_type,
-            bits,
-            age_days,
-            warning,
-        });
-    }
-
+        Some(SshKey { filename, key_type: key_type.into(), bits, warning })
+    };
+    let mut keys: Vec<SshKey> = files.filter_map(key).collect();
     keys.sort_by(|a, b| a.filename.cmp(&b.filename));
     keys
 }
 
-/// Collect the full environment analysis without printing.
-/// Used by the TUI dashboard.
-pub fn collect_env() -> EnvReport {
-    analyze()
+#[cfg(unix)]
+fn open_to_others(private: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(private).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
 }
 
-/// Run the env command: analyze and display environment info.
-pub fn run(filter: Option<&str>, json: bool) -> Result<(), EnvError> {
-    let report = analyze();
+#[cfg(not(unix))]
+fn open_to_others(_: &Path) -> bool {
+    false
+}
 
-    if json {
-        let json_str = serde_json::to_string_pretty(&report).map_err(io::Error::other)?;
-        println!("{json_str}");
-        return Ok(());
+/// Type and size of a line such as `ssh-rsa AAAA... me@here`.
+fn public_key(line: &str) -> Option<(&'static str, Option<u32>)> {
+    let mut words = line.split_whitespace();
+    let name = words.next()?;
+    let data = BASE64.decode(words.next()?.as_bytes()).ok()?;
+    // The data is a row of fields, each a 4-byte length and that many bytes.
+    let mut rest = &data[..];
+    let mut field = || {
+        let (length, after) = rest.split_first_chunk::<4>()?;
+        let (field, after) = after.split_at_checked(u32::from_be_bytes(*length) as usize)?;
+        rest = after;
+        Some(field)
+    };
+    if field()? != name.as_bytes() {
+        return None;
     }
+    let mut number_bits = |nth: usize| {
+        let number = (0..nth).filter_map(|_| field()).last()?;
+        let number = &number[number.iter().position(|b| *b != 0)?..];
+        Some(number.len() as u32 * 8 - number[0].leading_zeros())
+    };
+    Some(match name {
+        "ssh-rsa" => ("RSA", number_bits(2)), // after the exponent
+        "ssh-dss" => ("DSA", number_bits(1)),
+        "ssh-ed25519" => ("ED25519", Some(256)),
+        "sk-ssh-ed25519@openssh.com" => ("ED25519 security key", Some(256)),
+        "ecdsa-sha2-nistp256" => ("ECDSA", Some(256)),
+        "ecdsa-sha2-nistp384" => ("ECDSA", Some(384)),
+        "ecdsa-sha2-nistp521" => ("ECDSA", Some(521)),
+        "sk-ecdsa-sha2-nistp256@openssh.com" => ("ECDSA security key", Some(256)),
+        _ => return None,
+    })
+}
 
-    let show_all = filter.is_none();
-    let filter_lower = filter.map(|f| f.to_lowercase());
-
-    // Header
-    println!();
-    println!(
-        "  {} {} {} {} {}",
-        "devpulse".bold(),
-        "──".dimmed(),
-        "Env".bold(),
-        "──".dimmed(),
-        "Developer Environment".dimmed()
-    );
-    println!();
-
-    // PATH section
-    if show_all || filter_lower.as_deref() == Some("path") {
-        println!(
-            "  {} ({} entries, {} issue(s)):",
-            "PATH".bold(),
-            report.path_entries.len(),
-            report.path_issues
-        );
-
-        for entry in &report.path_entries {
-            let idx = format!("{:>3}", entry.index);
-
-            if !entry.exists {
-                println!(
-                    "  {}  {}  {}",
-                    idx.dimmed(),
-                    entry.path,
-                    "[NOT FOUND]".red().bold()
-                );
-            } else if let Some(dup) = entry.duplicate_of {
-                println!(
-                    "  {}  {}  {}",
-                    idx.dimmed(),
-                    entry.path,
-                    format!("[DUPLICATE of #{dup}]").yellow().bold()
-                );
-            } else if !entry.tools.is_empty() {
-                println!(
-                    "  {}  {}  {}",
-                    idx.dimmed(),
-                    entry.path,
-                    entry.tools.join(", ").dimmed()
-                );
-            } else {
-                println!("  {}  {}", idx.dimmed(), entry.path);
+pub fn report(r: &Report) -> Text {
+    let mut t = Text::new("Environment");
+    let unset = |v: Option<&str>| match v {
+        Some(v) => (Tone::Plain, v.to_owned()),
+        None => (Tone::Dim, "not set".to_owned()),
+    };
+    if let Some(entries) = &r.path_entries {
+        t.heading("PATH");
+        for e in entries {
+            let shown = if e.path.is_empty() { "(empty: the current folder)" } else { &e.path };
+            let remark = match e.duplicate_of {
+                _ if !e.exists => (Tone::Warn, "does not exist".to_owned()),
+                Some(first) => (Tone::Warn, format!("same as {first}")),
+                None => (Tone::Good, e.tools.join(", ")),
+            };
+            t.push(vec![(Tone::Dim, format!("  {:>3}  ", e.index)), (Tone::Plain, format!("{shown}  ")), remark]);
+        }
+    }
+    if let Some(vars) = &r.dev_vars {
+        t.heading("Developer variables");
+        for (name, value) in vars {
+            t.push(vec![(Tone::Plain, pad(&format!("  {name}"), 22)), unset(value.as_deref())]);
+        }
+    }
+    if let Some(vars) = &r.proxy_vars {
+        t.heading("Proxy");
+        if vars.is_empty() {
+            t.note(Tone::Dim, "none");
+        }
+        for (name, value) in vars {
+            t.line([(Tone::Plain, pad(&format!("  {name}"), 22)), (Tone::Plain, value.clone())]);
+        }
+    }
+    if let Some(ci) = &r.ci_detected {
+        t.heading("Build server");
+        t.note(Tone::Dim, ci.as_deref().unwrap_or("no, this is an ordinary computer"));
+    }
+    if let Some(files) = &r.dotenv_files {
+        t.heading(".env files here");
+        if files.is_empty() {
+            t.note(Tone::Dim, "none");
+        }
+        for f in files {
+            let mut line = vec![(Tone::Plain, format!("  {}", f.path)), (Tone::Dim, format!("  {} keys  ", f.key_count))];
+            line.push(match f.git {
+                git::State::Tracked if f.at_risk() => (Tone::Bad, "in the git repository, with secrets".into()),
+                git::State::NotIgnored if f.at_risk() => (Tone::Warn, "has secrets and is not ignored by git".into()),
+                git::State::Tracked => (Tone::Dim, "in the git repository".into()),
+                git::State::NotIgnored => (Tone::Dim, "not ignored by git".into()),
+                git::State::Ignored => (Tone::Good, "ignored by git".into()),
+                git::State::NoRepository => (Tone::Dim, "not in a git repository".into()),
+                git::State::Unknown => (Tone::Warn, "git refused to answer: try git status there".into()),
+            });
+            t.push(line);
+            if !f.sensitive_keys.is_empty() {
+                t.note(Tone::Dim, &format!("  secrets: {}", f.sensitive_keys.join(", ")));
+            }
+            if let Some(problem) = &f.problem {
+                t.note(Tone::Warn, &format!("  {problem}"));
             }
         }
-        println!();
     }
-
-    // Dev tool variables
-    if show_all || filter_lower.as_deref() == Some("dev") || filter_lower.as_deref() == Some("vars")
-    {
-        println!("  {}:", "Dev Tools".bold());
-        for (key, val) in &report.dev_vars {
-            match val {
-                Some(v) => println!("    {:<20} {}", key, v),
-                None => println!("    {:<20} {}", key, "— (not set)".dimmed()),
-            }
+    if let Some(settings) = &r.git_config {
+        t.heading("git settings in this folder");
+        if settings.is_empty() {
+            t.note(Tone::Dim, "git is not installed");
         }
-        println!();
-    }
-
-    // Proxy variables
-    if show_all || filter_lower.as_deref() == Some("proxy") {
-        print!("  {}: ", "Proxy".bold());
-        if report.proxy_vars.is_empty() {
-            println!("{}", "none configured".dimmed());
-        } else {
-            println!();
-            for (key, val) in &report.proxy_vars {
-                if let Some(v) = val {
-                    println!("    {:<20} {}", key, v);
-                }
-            }
+        for s in settings {
+            let mut line = vec![(Tone::Plain, pad(&format!("  {}", s.key), 22)), unset(s.value.as_deref())];
+            line.extend(s.warning.iter().map(|w| (Tone::Warn, format!("  {w}"))));
+            t.push(line);
         }
-        println!();
     }
-
-    // CI detection
-    if show_all || filter_lower.as_deref() == Some("ci") {
-        print!("  {}: ", "CI".bold());
-        match &report.ci_detected {
-            Some(name) => println!("{}", name.green().bold()),
-            None => println!("{}", "not detected".dimmed()),
+    if let Some(keys) = &r.ssh_keys {
+        t.heading("SSH keys");
+        if keys.is_empty() {
+            t.note(Tone::Dim, "none in ~/.ssh");
         }
-        println!();
-    }
-
-    // .env files
-    if show_all || filter_lower.as_deref() == Some("dotenv") || filter_lower.as_deref() == Some(".env") {
-        println!("  {}:", ".env Files".bold());
-        if report.dotenv_files.is_empty() {
-            println!("    {}", "none found".dimmed());
-        } else {
-            for df in &report.dotenv_files {
-                let status = if !df.gitignored && !df.sensitive_keys.is_empty() {
-                    format!("{}", " ⚠ NOT GITIGNORED".yellow().bold())
-                } else if df.gitignored {
-                    format!("{}", " ✓ gitignored".green())
-                } else {
-                    String::new()
-                };
-
-                println!(
-                    "    {}  ({} keys){}",
-                    df.path,
-                    df.key_count,
-                    status,
-                );
-
-                if !df.sensitive_keys.is_empty() {
-                    println!(
-                        "      {} {}",
-                        "sensitive:".yellow(),
-                        df.sensitive_keys.join(", ").yellow()
-                    );
-                }
-            }
+        for k in keys {
+            let bits = k.bits.map(|b| format!(" {b}")).unwrap_or_default();
+            let mut line = vec![(Tone::Plain, pad(&format!("  {}", k.filename), 28)), (Tone::Dim, format!("{}{bits}", k.key_type))];
+            line.extend(k.warning.iter().map(|w| (Tone::Warn, format!("  {w}"))));
+            t.push(line);
         }
-        println!();
     }
-
-    Ok(())
+    t
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
-    fn test_path_separator() {
-        let sep = path_separator();
-        if cfg!(windows) {
-            assert_eq!(sep, ';');
-        } else {
-            assert_eq!(sep, ':');
+    fn proxy_passwords_are_hidden() {
+        for (value, shown) in [
+            ("http://me:s3cret@proxy.example:8080", "http://***@proxy.example:8080"),
+            ("me:s3cret@proxy:8080", "***@proxy:8080"),
+            ("http://me:p@ss/w@proxy:1", "http://***@proxy:1"),
+            ("http://proxy:8080/", "http://proxy:8080/"),
+            ("localhost,.example.com", "localhost,.example.com"),
+        ] {
+            assert_eq!(hide_login(value), shown);
         }
     }
 
     #[test]
-    fn test_analyze_returns_report() {
-        let report = analyze();
-        // PATH should have at least one entry on any system
-        assert!(!report.path_entries.is_empty());
+    fn path_problems() {
+        let tmp = tempfile::tempdir().unwrap();
+        let here = tmp.path().to_path_buf();
+        let slash = PathBuf::from(format!("{}{}", here.display(), std::path::MAIN_SEPARATOR));
+        let path = std::env::join_paths([here.clone(), here.join("gone"), slash]).unwrap();
+        let entries = path_entries(&path);
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0].exists && entries[0].duplicate_of.is_none());
+        assert!(!entries[1].exists);
+        assert_eq!(entries[2].duplicate_of, Some(1));
     }
 
     #[test]
-    fn test_env_report_serialization() {
-        let report = EnvReport {
-            path_entries: vec![PathEntry {
-                index: 1,
-                path: "/usr/bin".to_string(),
-                exists: true,
-                duplicate_of: None,
-                tools: vec!["git".to_string()],
-            }],
-            path_issues: 0,
-            dev_vars: BTreeMap::new(),
-            proxy_vars: BTreeMap::new(),
-            ci_detected: None,
-            dotenv_files: Vec::new(),
-            git_config: Vec::new(),
-            ssh_keys: Vec::new(),
+    fn dotenv_files_and_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git::test_repo(dir);
+        fs::write(dir.join(".env"), "DB_PASSWORD=hunter2\nAUTHOR=me\nURL=pg://u:p@h/db\nTOKEN=\n").unwrap();
+        fs::write(dir.join(".env.example"), "DB_PASSWORD=change-me\n").unwrap();
+        fs::create_dir(dir.join("node_modules")).unwrap();
+        fs::write(dir.join("node_modules/.env"), "A=1").unwrap();
+        let files = dotenv_files(dir);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].sensitive_keys, ["DB_PASSWORD", "URL"]);
+        assert!(files[0].at_risk() && !files[1].at_risk());
+        let shown = report(&Report { dotenv_files: Some(files), ..Report::default() }).plain();
+        assert!(shown.contains("has secrets and is not ignored"), "{shown}");
+        assert!(!shown.contains("hunter2"));
+        // The repository is found from a folder inside it too.
+        fs::create_dir(dir.join("inner")).unwrap();
+        fs::write(dir.join("inner/.env"), "A=1").unwrap();
+        assert_eq!(dotenv_files(&dir.join("inner"))[0].git, git::State::NotIgnored);
+        fs::write(dir.join(".gitignore"), ".env\n").unwrap();
+        assert!(!dotenv_files(dir)[0].at_risk());
+    }
+
+    #[test]
+    fn key_types_and_sizes() {
+        let wire = |fields: &[&[u8]]| {
+            let mut data = Vec::new();
+            for f in fields {
+                data.extend((f.len() as u32).to_be_bytes());
+                data.extend(*f);
+            }
+            BASE64.encode(&data)
         };
-        let json = serde_json::to_string(&report).unwrap();
-        assert!(json.contains("path_entries"));
-        assert!(json.contains("/usr/bin"));
+        for bits in [1024usize, 2048, 3072, 4096] {
+            // A leading zero byte, then a number whose top bit is set.
+            let mut n = vec![0xff; bits / 8 + 1];
+            n[0] = 0;
+            let line = format!("ssh-rsa {} me", wire(&[b"ssh-rsa", &[1, 0, 1], &n]));
+            assert_eq!(public_key(&line), Some(("RSA", Some(bits as u32))));
+        }
+        let ed = format!("ssh-ed25519 {}", wire(&[b"ssh-ed25519", &[7; 32]]));
+        assert_eq!(public_key(&ed), Some(("ED25519", Some(256))));
+        for bad in ["", "ssh-rsa", "ssh-rsa !!!", "ssh-rsa AAAA", "hello world"] {
+            assert_eq!(public_key(bad), None, "{bad}");
+        }
+        let liar = format!("ssh-rsa {}", wire(&[b"ssh-ed25519", &[7; 32]]));
+        assert_eq!(public_key(&liar), None);
     }
 
     #[test]
-    fn test_ci_vars_constant() {
-        // Verify CI_VARS has expected entries
-        assert!(CI_VARS.iter().any(|(var, _)| *var == "GITHUB_ACTIONS"));
-        assert!(CI_VARS.iter().any(|(var, _)| *var == "CI"));
+    fn only_the_section_asked_for() {
+        let r = collect(Some(Section::Ci), Path::new("."));
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json.as_object().unwrap().keys().collect::<Vec<_>>(), ["ci_detected"]);
     }
 }

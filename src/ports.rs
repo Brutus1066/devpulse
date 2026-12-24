@@ -1,656 +1,406 @@
-//! Listening port inspector with process name resolution and network scanner.
-//!
-//! Cross-platform port scanning using native OS tools:
-//! - Windows: `netstat -ano` + sysinfo for PID resolution
-//! - Linux: `ss -tlnp` with fallback to netstat
-//! - macOS: `lsof -iTCP -sTCP:LISTEN -n -P`
-//!
-//! Also provides a lightweight TCP connect scanner for probing
-//! common development and infrastructure ports on any host.
+//! Which programs on this computer are listening on a TCP port.
 
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::process::Command;
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use colored::Colorize;
-
-use crate::utils::safe_truncate;
-use rayon::prelude::*;
+use anyhow::Result;
 use serde::Serialize;
-use thiserror::Error;
 
-/// Errors specific to the ports module.
-#[derive(Error, Debug)]
-pub enum PortsError {
-    /// Failed to run the system port listing command
-    #[error("Failed to list ports: {0}")]
-    CommandFailed(String),
+use crate::text::{self, Text, Tone, pad};
 
-    /// IO error
-    #[error("IO error: {0}")]
-    Io(#[from] io::Error),
+#[derive(Debug, Serialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Port {
+    pub port: u16,
+    pub proto: &'static str,
+    /// `None` when the system does not let us see whose it is.
+    pub pid: Option<u32>,
+    pub process: Option<String>,
+    pub address: IpAddr,
+    /// It accepts connections on an address other computers may reach. A firewall may
+    /// still stop them.
+    pub beyond_this_computer: bool,
 }
 
-/// A single listening port entry.
-#[derive(Debug, Serialize, Clone)]
-pub struct PortEntry {
-    /// Port number
-    pub port: u16,
-    /// Protocol (TCP/UDP)
-    pub proto: String,
-    /// Process ID
-    pub pid: u32,
-    /// Process name
-    pub process: String,
-    /// Listening address (0.0.0.0, 127.0.0.1, ::, etc.)
-    pub address: String,
+impl Port {
+    fn new(address: IpAddr, port: u16, pid: Option<u32>, process: Option<String>) -> Self {
+        let address = address.to_canonical();
+        let beyond_this_computer = !address.is_loopback();
+        Self { port, proto: "TCP", pid, process, address, beyond_this_computer }
+    }
 }
 
-/// Result of a TCP connect probe on a single port.
-#[derive(Debug, Serialize, Clone)]
-pub struct QuickScanEntry {
-    /// Port number probed
-    pub port: u16,
-    /// Whether the port accepted a TCP connection
-    pub open: bool,
-    /// Service name hint
-    pub service: String,
-    /// Connection latency in milliseconds (only if open)
-    pub latency_ms: Option<u64>,
-    /// Banner string grabbed from the service (if available)
+/// An open port and what it says when connected to.
+#[derive(Debug, Serialize)]
+pub struct Probed {
+    #[serde(flatten)]
+    pub port: Port,
+    pub service: Option<&'static str>,
+    pub latency_ms: Option<f64>,
     pub banner: Option<String>,
 }
 
-/// Common development and infrastructure ports for quick scanning.
-const QUICK_SCAN_PORTS: &[(u16, &str)] = &[
-    (22,    "ssh"),
-    (80,    "http"),
-    (443,   "https"),
-    (3000,  "dev-server"),
-    (3306,  "mysql"),
-    (5000,  "flask"),
-    (5173,  "vite"),
-    (5432,  "postgres"),
-    (6379,  "redis"),
-    (8000,  "django"),
-    (8080,  "http-alt"),
-    (8443,  "https-alt"),
-    (8888,  "jupyter"),
-    (9090,  "prometheus"),
-    (9200,  "elasticsearch"),
-    (27017, "mongodb"),
-];
-
-/// Quick TCP connect scan of common development ports on a target host.
-///
-/// Uses rayon for parallel probing with a 200ms connect timeout.
-/// Attempts banner grabbing on open ports (500ms read timeout).
-/// Returns results for ALL ports (open and closed) so callers can show a full matrix.
-pub fn quick_scan(host: &str) -> Vec<QuickScanEntry> {
-    let timeout = Duration::from_millis(200);
-    let host_owned = host.to_string();
-
-    QUICK_SCAN_PORTS
-        .par_iter()
-        .map(|&(port, service)| {
-            let addr_str = format!("{host_owned}:{port}");
-            let start = Instant::now();
-            let open = match addr_str.to_socket_addrs() {
-                Ok(mut addrs) => addrs
-                    .next()
-                    .map(|a| TcpStream::connect_timeout(&a, timeout).is_ok())
-                    .unwrap_or(false),
-                Err(_) => false,
-            };
-            let latency_ms = if open {
-                Some(start.elapsed().as_millis() as u64)
-            } else {
-                None
-            };
-            let banner = if open {
-                grab_banner(&host_owned, port)
-            } else {
-                None
-            };
-            QuickScanEntry {
-                port,
-                open,
-                service: service.to_string(),
-                latency_ms,
-                banner,
-            }
-        })
-        .collect()
+/// What usually runs on a port. A guess from the number alone.
+pub fn usual(port: u16) -> Option<&'static str> {
+    Some(match port {
+        21 => "ftp",
+        22 => "ssh",
+        25 => "smtp",
+        53 => "dns",
+        80 | 8080 => "http",
+        135 => "windows rpc",
+        139 | 445 => "file sharing",
+        443 | 8443 => "https",
+        631 => "printing",
+        1433 => "sql server",
+        2375 | 2376 => "docker",
+        3000 => "dev server",
+        3306 => "mysql",
+        3389 => "remote desktop",
+        4200 => "angular",
+        4321 => "astro",
+        5173 => "vite",
+        5432 => "postgresql",
+        5672 => "rabbitmq",
+        6379 => "redis",
+        8000 => "dev server",
+        8888 => "jupyter",
+        9090 => "prometheus",
+        9200 => "elasticsearch",
+        11434 => "ollama",
+        27017 => "mongodb",
+        _ => return None,
+    })
 }
 
-/// Scan a custom range of ports on a target host using rayon parallelism.
-///
-/// Each port gets a 200ms connect timeout and banner grab attempt on open ports.
-pub fn scan_range(host: &str, start_port: u16, end_port: u16) -> Vec<QuickScanEntry> {
-    let timeout = Duration::from_millis(200);
-    let host_owned = host.to_string();
-    let ports: Vec<u16> = (start_port..=end_port).collect();
-
-    ports
-        .par_iter()
-        .map(|&port| {
-            let addr_str = format!("{host_owned}:{port}");
-            let start = Instant::now();
-            let open = match addr_str.to_socket_addrs() {
-                Ok(mut addrs) => addrs
-                    .next()
-                    .map(|a| TcpStream::connect_timeout(&a, timeout).is_ok())
-                    .unwrap_or(false),
-                Err(_) => false,
-            };
-            let latency_ms = if open {
-                Some(start.elapsed().as_millis() as u64)
-            } else {
-                None
-            };
-            let banner = if open {
-                grab_banner(&host_owned, port)
-            } else {
-                None
-            };
-            let svc = service_hint(port)
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("port-{port}"));
-            QuickScanEntry {
-                port,
-                open,
-                service: svc,
-                latency_ms,
-                banner,
-            }
-        })
-        .collect()
+pub fn list() -> Result<Vec<Port>> {
+    let ports: BTreeSet<Port> = system::list()?.into_iter().collect();
+    Ok(ports.into_iter().collect())
 }
 
-/// Attempt to grab a service banner from an open port.
-///
-/// Uses protocol-specific probes for HTTP, Redis, SMTP, MySQL, and SSH.
-/// Falls back to reading whatever the server sends within 500ms.
-fn grab_banner(host: &str, port: u16) -> Option<String> {
-    let addr_str = format!("{host}:{port}");
-    let addr = addr_str.to_socket_addrs().ok()?.next()?;
-    let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
-    stream
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .ok()?;
-    stream
-        .set_write_timeout(Some(Duration::from_millis(500)))
-        .ok()?;
+#[cfg(windows)]
+mod system {
+    use super::*;
+    use crate::run;
+    use anyhow::{Context, bail};
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
-    // Protocol-specific probes
-    let mut stream = stream;
-    match port {
-        80 | 3000 | 4200 | 4321 | 5000 | 5173 | 5500 | 8000 | 8080 | 8443 | 8888 | 9090 => {
-            // HTTP: send minimal HEAD request
-            let req = format!("HEAD / HTTP/1.0\r\nHost: {host}\r\n\r\n");
-            if stream.write_all(req.as_bytes()).is_err() {
+    pub fn list() -> Result<Vec<Port>> {
+        // By full path, so that nothing else named netstat is started.
+        let root = std::env::var_os("SystemRoot").context("SystemRoot is not set")?;
+        let netstat = std::path::Path::new(&root).join("System32").join("netstat.exe");
+        let out = match run::run_at(&netstat, &["-ano"], Duration::from_secs(20)) {
+            Ok(out) if out.ok() => out,
+            _ => bail!("netstat did not answer"),
+        };
+        let mut system = System::new().context("cannot list the running programs")?;
+        system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        let name = |pid: u32| match pid {
+            0 => None,
+            4 => Some("System".to_owned()),
+            _ => system.process(Pid::from_u32(pid)).map(|p| p.name().to_string_lossy().into_owned()),
+        };
+        Ok(parse(&out.text(), name))
+    }
+
+    /// Reads `TCP  0.0.0.0:80  0.0.0.0:0  LISTENING  1234`. The word for LISTENING depends
+    /// on the language of Windows, so a remote port of 0 is what counts.
+    pub fn parse(text: &str, name: impl Fn(u32) -> Option<String>) -> Vec<Port> {
+        let line = |line: &str| {
+            let mut words = line.split_whitespace();
+            if words.next()? != "TCP" {
                 return None;
             }
-            let _ = stream.flush();
-            let mut reader = BufReader::new(&stream);
-            let mut first_line = String::new();
-            if reader.read_line(&mut first_line).is_ok() && !first_line.is_empty() {
-                // Read Server header if present
-                let mut server = None;
-                for _ in 0..15 {
-                    let mut header_line = String::new();
-                    if reader.read_line(&mut header_line).is_err() || header_line.trim().is_empty()
-                    {
-                        break;
-                    }
-                    if let Some(val) = header_line.strip_prefix("Server: ") {
-                        server = Some(val.trim().to_string());
-                        break;
-                    }
-                    // Case-insensitive check
-                    let lower = header_line.to_lowercase();
-                    if lower.starts_with("server:") {
-                        let val = header_line[7..].trim().to_string();
-                        server = Some(val);
-                        break;
-                    }
+            let local: SocketAddr = words.next()?.parse().ok()?;
+            let remote: SocketAddr = words.next()?.parse().ok()?;
+            let pid = words.last()?.parse().ok()?;
+            (remote.port() == 0).then(|| Port::new(local.ip(), local.port(), Some(pid), name(pid)))
+        };
+        text.lines().filter_map(line).collect()
+    }
+
+    #[test]
+    fn reads_netstat_in_any_language() {
+        let text = "\nAktive Verbindungen\n\n  Proto  Lokale Adresse  Remoteadresse  Status  PID\n\
+            \x20 TCP    0.0.0.0:135      0.0.0.0:0       ABHÖREN       1200\n\
+            \x20 TCP    127.0.0.1:3000   0.0.0.0:0       LISTENING     77\n\
+            \x20 TCP    [::1]:3000       [::]:0          LISTENING     78\n\
+            \x20 TCP    10.0.0.2:50000   10.0.0.9:443    ESTABLISHED   99\n\
+            \x20 UDP    0.0.0.0:53       *:*                           5\n";
+        let ports = parse(text, |pid| Some(format!("p{pid}")));
+        let seen: Vec<_> = ports.iter().map(|p| (p.port, p.pid.unwrap(), p.beyond_this_computer)).collect();
+        assert_eq!(seen, [(135, 1200, true), (3000, 77, false), (3000, 78, false)]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod system {
+    use super::*;
+    use anyhow::Context;
+    use std::collections::HashMap;
+    use std::fs;
+
+    pub fn list() -> Result<Vec<Port>> {
+        let v4 = fs::read_to_string("/proc/net/tcp").context("cannot read /proc/net/tcp")?;
+        let v6 = fs::read_to_string("/proc/net/tcp6").unwrap_or_default(); // IPv6 may be off
+        let owners = owners();
+        let sockets = parse(&v4).into_iter().chain(parse(&v6));
+        let port = |(at, inode): (SocketAddr, u64)| {
+            let pid = owners.get(&inode).copied();
+            let name = pid.and_then(|p| fs::read_to_string(format!("/proc/{p}/comm")).ok());
+            Port::new(at.ip(), at.port(), pid, name.map(|n| n.trim_end().to_owned()))
+        };
+        Ok(sockets.map(port).collect())
+    }
+
+    /// Socket number to process, for the processes we are allowed to look at.
+    fn owners() -> HashMap<u64, u32> {
+        let mut owners = HashMap::new();
+        let processes = fs::read_dir("/proc").into_iter().flatten().flatten();
+        for pid in processes.filter_map(|p| p.file_name().to_str()?.parse::<u32>().ok()) {
+            let files = fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten();
+            for link in files.filter_map(|f| fs::read_link(f.path()).ok()) {
+                let link = link.to_string_lossy();
+                let inode = link.strip_prefix("socket:[").and_then(|l| l.strip_suffix(']'));
+                if let Some(inode) = inode.and_then(|i| i.parse().ok()) {
+                    // The lowest number is the main process, not one of its workers.
+                    let owner = owners.entry(inode).or_insert(pid);
+                    *owner = pid.min(*owner);
                 }
-                let status = first_line.trim().to_string();
-                match server {
-                    Some(srv) => Some(format!("{status} | {srv}")),
-                    None => Some(status),
-                }
-            } else {
-                None
             }
         }
-        6379 => {
-            // Redis: send PING
-            if stream.write_all(b"PING\r\n").is_err() {
+        owners
+    }
+
+    /// Listening sockets (state 0A) in the kernel's table, with their socket number.
+    pub fn parse(table: &str) -> Vec<(SocketAddr, u64)> {
+        let line = |line: &str| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let (ip, port) = words.get(1)?.split_once(':')?;
+            if *words.get(3)? != "0A" {
                 return None;
             }
-            let _ = stream.flush();
-            let mut reader = BufReader::new(&stream);
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_ok() && !line.is_empty() {
-                Some(format!("Redis: {}", line.trim()))
-            } else {
-                None
-            }
+            let at = SocketAddr::new(address(ip)?, u16::from_str_radix(port, 16).ok()?);
+            Some((at, words.get(9)?.parse().ok()?))
+        };
+        table.lines().skip(1).filter_map(line).collect()
+    }
+
+    /// The table shows addresses as 32-bit numbers in the processor's own byte order.
+    fn address(hex: &str) -> Option<IpAddr> {
+        let words = (0..hex.len() / 8).map(|i| u32::from_str_radix(hex.get(i * 8..i * 8 + 8)?, 16).ok());
+        let bytes: Vec<u8> = words.collect::<Option<Vec<_>>>()?.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        if let Ok(v4) = <[u8; 4]>::try_from(&bytes[..]) {
+            return Some(v4.into());
         }
-        _ => {
-            // Generic: just read whatever the server sends (SSH, SMTP, MySQL send banners)
-            let mut reader = BufReader::new(&stream);
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_ok() && !line.is_empty() {
-                let trimmed = line.trim().to_string();
-                // Limit banner length (UTF-8 safe)
-                Some(safe_truncate(&trimmed, 120))
-            } else {
-                None
-            }
+        <[u8; 16]>::try_from(&bytes[..]).ok().map(IpAddr::from)
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn reads_the_kernel_table() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+            \x20  0: 0100007F:0CEA 00000000:0000 0A 00000000:00000000 00:00000000 00000000   999        0 31337 1 0 100 0 0 10 0\n\
+            \x20  1: 0100007F:0CEA 0100007F:C350 01 00000000:00000000 00:00000000 00000000   999        0 31338 1 0 100 0 0 10 0\n\
+            \x20  2: 00000000000000000000000001000000:1538 00000000000000000000000000000000:0000 0A 0:0 00:0 0 0 0 7 1 0\n";
+        let seen: Vec<_> = parse(table).iter().map(|(a, i)| format!("{a} {i}")).collect();
+        assert_eq!(seen, ["127.0.0.1:3306 31337", "[::1]:5432 7"]);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod system {
+    use super::*;
+    use crate::run::{self, Fail};
+    use anyhow::bail;
+
+    pub fn list() -> Result<Vec<Port>> {
+        // -F prints one field per line, made for programs to read.
+        let args = ["-nP", "-iTCP", "-sTCP:LISTEN", "-FpcnPt"];
+        match run::run("lsof", &args, Duration::from_secs(20)) {
+            // lsof also uses code 1 when nothing is listening.
+            Ok(out) if out.ok() || out.stdout.is_empty() || out.code == Some(1) => Ok(parse(&out.text())),
+            Err(Fail::NotFound) => bail!("lsof is not installed"),
+            _ => bail!("lsof did not answer"),
         }
     }
-}
 
-/// Collect quick scan results for the TUI.
-pub fn collect_quick_scan(host: &str) -> Vec<QuickScanEntry> {
-    quick_scan(host)
-}
-
-/// Get a service hint for well-known ports.
-/// Covers 30+ common development, database, and infrastructure services.
-fn service_hint(port: u16) -> Option<&'static str> {
-    match port {
-        21 => Some("ftp"),
-        22 => Some("ssh"),
-        23 => Some("telnet"),
-        25 => Some("smtp"),
-        53 => Some("dns"),
-        80 => Some("http"),
-        110 => Some("pop3"),
-        143 => Some("imap"),
-        443 => Some("https"),
-        445 => Some("smb"),
-        993 => Some("imaps"),
-        995 => Some("pop3s"),
-        1433 => Some("mssql"),
-        1521 => Some("oracle"),
-        2375 => Some("docker"),
-        2376 => Some("docker-tls"),
-        3000 => Some("dev-server"),
-        3306 => Some("mysql"),
-        4200 => Some("angular"),
-        4321 => Some("astro"),
-        5000 => Some("flask"),
-        5173 => Some("vite"),
-        5432 => Some("postgres"),
-        5500 => Some("live-server"),
-        5672 => Some("rabbitmq"),
-        6379 => Some("redis"),
-        8000 => Some("django"),
-        8080 => Some("http-alt"),
-        8443 => Some("https-alt"),
-        8888 => Some("jupyter"),
-        9090 => Some("prometheus"),
-        9200 => Some("elasticsearch"),
-        9418 => Some("git-daemon"),
-        15672 => Some("rabbitmq-mgmt"),
-        27017 => Some("mongodb"),
-        _ => None,
-    }
-}
-
-/// Public accessor for service hints (used by TUI).
-pub fn service_hint_pub(port: u16) -> Option<&'static str> {
-    service_hint(port)
-}
-
-/// Collect all listening port entries without printing.
-/// Used by the TUI dashboard.
-pub fn collect_ports() -> Result<Vec<PortEntry>, PortsError> {
-    list_ports()
-}
-
-/// List listening ports on the current system.
-fn list_ports() -> Result<Vec<PortEntry>, PortsError> {
-    #[cfg(target_os = "windows")]
-    {
-        list_ports_windows()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        list_ports_linux()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        list_ports_macos()
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    {
-        Err(PortsError::CommandFailed(
-            "Unsupported platform".to_string(),
-        ))
-    }
-}
-
-/// Windows: parse `netstat -ano` output and resolve PIDs with sysinfo.
-#[cfg(target_os = "windows")]
-fn list_ports_windows() -> Result<Vec<PortEntry>, PortsError> {
-    let output = Command::new("netstat")
-        .args(["-ano"])
-        .output()
-        .map_err(|e| PortsError::CommandFailed(e.to_string()))?;
-
-    if !output.status.success() {
-        return Err(PortsError::CommandFailed("netstat failed".to_string()));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut entries = Vec::new();
-    let mut seen_ports = std::collections::HashSet::new();
-
-    // Build PID -> process name map using sysinfo
-    use sysinfo::System;
-    let mut sys = System::new();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-
-    for line in stdout.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        // TCP    0.0.0.0:80    0.0.0.0:0    LISTENING    1234
-        if parts.len() >= 5 && parts[3] == "LISTENING" {
-            let proto = parts[0].to_string();
-            if let Some((addr, port_str)) = parts[1].rsplit_once(':') {
-                if let Ok(port) = port_str.parse::<u16>() {
-                    if seen_ports.insert(port) {
-                        let pid = parts[4].parse::<u32>().unwrap_or(0);
-                        let process = resolve_process_name(&sys, pid);
-                        entries.push(PortEntry {
-                            port,
-                            proto,
-                            pid,
-                            process,
-                            address: addr.to_string(),
-                        });
+    pub fn parse(text: &str) -> Vec<Port> {
+        let (mut pid, mut name, mut v6) = (None, None, false);
+        let mut ports = Vec::new();
+        for line in text.lines().filter(|l| l.is_ascii() || l.starts_with('c')) {
+            let Some((kind, value)) = line.split_at_checked(1) else { continue };
+            match kind {
+                "p" => (pid, name) = (value.parse().ok(), None),
+                "c" => name = Some(value.to_owned()),
+                "t" => v6 = value == "IPv6",
+                "n" => {
+                    let Some((ip, port)) = value.rsplit_once(':') else { continue };
+                    let any: IpAddr = if v6 { Ipv6Addr::UNSPECIFIED.into() } else { Ipv4Addr::UNSPECIFIED.into() };
+                    let ip = ip.trim_matches(['[', ']']);
+                    let ip = ip.split('%').next().unwrap_or(ip);
+                    let ip = if ip == "*" { Some(any) } else { ip.parse().ok() };
+                    if let (Some(ip), Ok(port)) = (ip, port.parse()) {
+                        ports.push(Port::new(ip, port, pid, name.clone()));
                     }
                 }
+                _ => {}
             }
         }
+        ports
     }
 
-    entries.sort_by_key(|e| e.port);
-    Ok(entries)
+    #[test]
+    fn reads_lsof() {
+        let text = "p501\ncnode server\nf23\ntIPv6\nPTCP\nn*:3000\nf24\ntIPv4\nPTCP\nn127.0.0.1:9229\n\
+            p77\ncpostgres\nf5\ntIPv6\nPTCP\nn[::1]:5432\n";
+        let seen: Vec<_> = parse(text).iter().map(|p| format!("{} {} {}", p.process.as_deref().unwrap(), p.address, p.port)).collect();
+        assert_eq!(seen, ["node server :: 3000", "node server 127.0.0.1 9229", "postgres ::1 5432"]);
+    }
 }
 
-/// Resolve a PID to process name using sysinfo.
-#[cfg(target_os = "windows")]
-fn resolve_process_name(sys: &sysinfo::System, pid: u32) -> String {
-    use sysinfo::Pid;
-    sys.process(Pid::from_u32(pid))
-        .map(|p| p.name().to_string_lossy().to_string())
-        .unwrap_or_else(|| "—".to_string())
+/// Reads `8000-9000`.
+pub fn parse_range(s: &str) -> Result<(u16, u16), String> {
+    let parse = |p: &str| p.trim().parse::<u16>().ok().filter(|p| *p > 0);
+    match s.split_once('-').map(|(a, b)| (parse(a), parse(b))) {
+        Some((Some(a), Some(b))) if a <= b => Ok((a, b)),
+        _ => Err("use FIRST-LAST, such as 8000-9000".into()),
+    }
 }
 
-/// Linux: parse `ss -tlnp` output.
-#[cfg(target_os = "linux")]
-fn list_ports_linux() -> Result<Vec<PortEntry>, PortsError> {
-    let output = Command::new("ss")
-        .args(["-tlnp"])
-        .output()
-        .map_err(|e| PortsError::CommandFailed(e.to_string()))?;
-
-    if !output.status.success() {
-        return Err(PortsError::CommandFailed("ss command failed".to_string()));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut entries = Vec::new();
-
-    for line in stdout.lines().skip(1) {
-        // LISTEN  0  4096  0.0.0.0:80  0.0.0.0:*  users:(("nginx",pid=1234,fd=6))
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 5 {
-            if let Some((addr, port_str)) = parts[3].rsplit_once(':') {
-                if let Ok(port) = port_str.parse::<u16>() {
-                    // Extract process info from users:(...) field
-                    let (process, pid) = if parts.len() > 5 {
-                        extract_linux_process(parts[5])
-                    } else {
-                        ("—".to_string(), 0)
-                    };
-
-                    entries.push(PortEntry {
-                        port,
-                        proto: "TCP".to_string(),
-                        pid,
-                        process,
-                        address: addr
-                            .trim_start_matches('[')
-                            .trim_end_matches(']')
-                            .to_string(),
-                    });
-                }
-            }
-        }
-    }
-
-    entries.sort_by_key(|e| e.port);
-    Ok(entries)
+/// The same list without connecting to anything.
+pub fn unprobed(ports: Vec<Port>) -> Vec<Probed> {
+    let entry = |port: Port| Probed { service: usual(port.port), port, latency_ms: None, banner: None };
+    ports.into_iter().map(entry).collect()
 }
 
-/// Extract process name and PID from ss users: field.
-#[cfg(target_os = "linux")]
-fn extract_linux_process(field: &str) -> (String, u32) {
-    // Format: users:(("nginx",pid=1234,fd=6))
-    let mut name = "—".to_string();
-    let mut pid = 0u32;
-
-    if let Some(start) = field.find("((\"") {
-        let rest = &field[start + 3..];
-        if let Some(end) = rest.find('"') {
-            name = rest[..end].to_string();
+/// Connects to each listening port and notes what it says about itself.
+pub fn probe(ports: Vec<Port>) -> Vec<Probed> {
+    std::thread::scope(|s| {
+        let mut probed = Vec::new();
+        for group in ports.chunks(32) {
+            let running: Vec<_> = group.iter().map(|p| s.spawn(|| probe_one(p.clone()))).collect();
+            probed.extend(running.into_iter().map(|h| h.join().expect("a probe panicked")));
         }
-    }
-    if let Some(start) = field.find("pid=") {
-        let rest = &field[start + 4..];
-        if let Some(end) = rest.find(|c: char| !c.is_ascii_digit()) {
-            pid = rest[..end].parse().unwrap_or(0);
-        }
-    }
-
-    (name, pid)
+        probed
+    })
 }
 
-/// macOS: parse `lsof -iTCP -sTCP:LISTEN -n -P` output.
-#[cfg(target_os = "macos")]
-fn list_ports_macos() -> Result<Vec<PortEntry>, PortsError> {
-    let output = Command::new("lsof")
-        .args(["-iTCP", "-sTCP:LISTEN", "-n", "-P"])
-        .output()
-        .map_err(|e| PortsError::CommandFailed(e.to_string()))?;
-
-    if !output.status.success() {
-        return Err(PortsError::CommandFailed("lsof failed".to_string()));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut entries = Vec::new();
-
-    for line in stdout.lines().skip(1) {
-        // nginx  1234  root  6u  IPv4  ...  TCP *:80 (LISTEN)
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 9 {
-            let process = parts[0].to_string();
-            let pid = parts[1].parse::<u32>().unwrap_or(0);
-
-            // Find the TCP field with port info (e.g., "*:80" or "127.0.0.1:3000")
-            for part in &parts[8..] {
-                if let Some((addr, port_str)) = part.rsplit_once(':') {
-                    if let Ok(port) = port_str.parse::<u16>() {
-                        let address = if addr == "*" {
-                            "0.0.0.0".to_string()
-                        } else {
-                            addr.to_string()
-                        };
-                        entries.push(PortEntry {
-                            port,
-                            proto: "TCP".to_string(),
-                            pid,
-                            process: process.clone(),
-                            address,
-                        });
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    entries.sort_by_key(|e| e.port);
-    Ok(entries)
+fn probe_one(port: Port) -> Probed {
+    let ip = match port.address {
+        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    let start = Instant::now();
+    let stream = TcpStream::connect_timeout(&(ip, port.port).into(), Duration::from_secs(1)).ok();
+    let latency_ms = stream.is_some().then(|| (start.elapsed().as_secs_f64() * 1e4).round() / 10.0);
+    let banner = stream.and_then(|s| banner(s, port.port));
+    Probed { service: usual(port.port), port, latency_ms, banner }
 }
 
-/// Run the ports command: list listening ports, optionally filter, print results.
-pub fn run(port_filter: Option<u16>, json: bool) -> Result<(), PortsError> {
-    let mut entries = list_ports()?;
-
-    // Apply port filter if specified
-    if let Some(filter_port) = port_filter {
-        entries.retain(|e| e.port == filter_port);
+fn banner(mut stream: TcpStream, port: u16) -> Option<String> {
+    let wait = Duration::from_millis(500);
+    stream.set_read_timeout(Some(wait)).ok()?;
+    stream.set_write_timeout(Some(wait)).ok()?;
+    // SSH, mail and database servers speak first. Only ports that normally carry HTTP
+    // are asked something.
+    if matches!(port, 80 | 3000 | 4200 | 4321 | 5000 | 5173 | 5500 | 8000 | 8080 | 8888 | 9090 | 9200) {
+        stream.write_all(b"HEAD / HTTP/1.0\r\nHost: localhost\r\n\r\n").ok()?;
     }
+    let mut buffer = [0; 1024];
+    let read = stream.read(&mut buffer).ok()?;
+    let text = String::from_utf8_lossy(&buffer[..read]);
+    let first = text.lines().next().unwrap_or("");
+    let server = text.lines().skip(1).find_map(|l| {
+        let (key, value) = l.split_once(':')?;
+        key.eq_ignore_ascii_case("server").then(|| value.trim())
+    });
+    // Binary greetings, such as MySQL's, are not worth showing.
+    let printable = |s: &str| !s.contains(|c: char| c.is_control() || c == '\u{fffd}');
+    let shown = match server {
+        Some(server) => format!("{} ({server})", first.trim()),
+        None => first.trim().to_owned(),
+    };
+    (!shown.is_empty() && printable(&shown)).then(|| shown.chars().take(120).collect())
+}
 
-    if json {
-        let json_str = serde_json::to_string_pretty(&entries)
-            .map_err(|e| PortsError::Io(io::Error::other(e)))?;
-        println!("{json_str}");
-        if port_filter.is_some() && entries.is_empty() {
-            return Err(PortsError::CommandFailed(format!(
-                "No process listening on port {}",
-                port_filter.unwrap()
-            )));
+pub fn report(ports: &[Probed]) -> Text {
+    let mut t = Text::new("Listening TCP ports");
+    if ports.is_empty() {
+        t.note(Tone::Plain, "None.");
+        return t;
+    }
+    t.line([(Tone::Dim, "   PORT  PROCESS                      PID  ADDRESS")]);
+    for p in ports {
+        let Port { port, pid, process, address, beyond_this_computer, .. } = &p.port;
+        let pid = pid.map_or("-".to_owned(), |p| p.to_string());
+        let (tone, shown) = match beyond_this_computer {
+            true if address.is_unspecified() => (Tone::Warn, format!("{address} (all networks)")),
+            true => (Tone::Warn, address.to_string()),
+            false => (Tone::Plain, address.to_string()),
+        };
+        let mut line = vec![
+            (Tone::Strong, format!("  {port:>5}  ")),
+            (Tone::Good, pad(process.as_deref().unwrap_or("not visible"), 22)),
+            (Tone::Dim, format!(" {pid:>9}  ")),
+            (tone, shown),
+        ];
+        if let Some(usual) = p.service {
+            line.push((Tone::Dim, format!("  usually {usual}")));
         }
-        return Ok(());
+        t.push(line);
+        if let Some(banner) = &p.banner {
+            t.line([(Tone::Accent, format!("         {banner}"))]);
+        }
     }
-
-    // Colored terminal output
-    println!();
-    println!(
-        "  {} {} {} {} {}",
-        "devpulse".bold(),
-        "──".dimmed(),
-        "Ports".bold(),
-        "──".dimmed(),
-        "Listening".dimmed()
+    t.blank();
+    let open = ports.iter().filter(|p| p.port.beyond_this_computer).count();
+    t.note(
+        Tone::Plain,
+        &format!("{}, {open} of them reachable from other computers unless a firewall stops it", text::count(ports.len(), "port", "ports")),
     );
-    println!();
-
-    if entries.is_empty() {
-        if let Some(p) = port_filter {
-            println!("  No process listening on port {p}.");
-        } else {
-            println!("  No listening ports found.");
-        }
-        println!();
-        if port_filter.is_some() {
-            return Err(PortsError::CommandFailed(format!(
-                "No process listening on port {}",
-                port_filter.unwrap()
-            )));
-        }
-        return Ok(());
+    if ports.iter().any(|p| p.port.process.is_none()) {
+        t.note(Tone::Dim, "Some belong to another user. Administrators see their names.");
     }
-
-    println!(
-        "  {:<8} {:<8} {:<8} {:<17} {}",
-        "Port".bold(),
-        "Proto".bold(),
-        "PID".bold(),
-        "Process".bold(),
-        "Address".bold()
-    );
-    println!("  {}", "─".repeat(55).dimmed());
-
-    for entry in &entries {
-        let port_str = entry.port.to_string().bold().white().to_string();
-        let hint = service_hint(entry.port)
-            .map(|h| format!(" ({})", h.dimmed()))
-            .unwrap_or_default();
-
-        println!(
-            "  {:<8} {:<8} {:<8} {:<17} {}{}",
-            port_str, entry.proto, entry.pid, entry.process, entry.address, hint,
-        );
-    }
-
-    println!();
-    println!(
-        "  {} listening port(s) found",
-        entries.len().to_string().bold()
-    );
-    println!();
-
-    Ok(())
+    t
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
 
     #[test]
-    fn test_service_hint_known_ports() {
-        assert_eq!(service_hint(80), Some("http"));
-        assert_eq!(service_hint(443), Some("https"));
-        assert_eq!(service_hint(3000), Some("dev-server"));
-        assert_eq!(service_hint(5432), Some("postgres"));
-    }
-
-    #[test]
-    fn test_service_hint_unknown_port() {
-        assert_eq!(service_hint(12345), None);
-    }
-
-    #[test]
-    fn test_port_entry_serialization() {
-        let entry = PortEntry {
-            port: 8080,
-            proto: "TCP".to_string(),
-            pid: 1234,
-            process: "node".to_string(),
-            address: "127.0.0.1".to_string(),
-        };
-        let json = serde_json::to_string(&entry).unwrap();
-        assert!(json.contains("\"port\":8080"));
-        assert!(json.contains("\"process\":\"node\""));
-    }
-
-    #[test]
-    fn test_quick_scan_returns_all_ports() {
-        let results = quick_scan("127.0.0.1");
-        assert_eq!(results.len(), QUICK_SCAN_PORTS.len());
-        for entry in &results {
-            assert!(!entry.service.is_empty());
-            if entry.open {
-                assert!(entry.latency_ms.is_some());
-            } else {
-                assert!(entry.latency_ms.is_none());
-                assert!(entry.banner.is_none());
+    fn finds_our_own_listener_and_its_greeting() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            while let Ok((mut c, _)) = server.accept() {
+                let _ = c.write_all(b"SSH-2.0-test\r\n");
             }
-        }
+        });
+        let mine: Vec<Port> = list().unwrap().into_iter().filter(|p| p.port == port).collect();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].pid, Some(std::process::id()));
+        assert!(mine[0].process.is_some() && !mine[0].beyond_this_computer);
+        let probed = probe(mine);
+        assert_eq!(probed[0].banner.as_deref(), Some("SSH-2.0-test"));
+        assert!(report(&probed).plain().contains("SSH-2.0-test"));
     }
 
     #[test]
-    fn test_quick_scan_entry_serialization() {
-        let entry = QuickScanEntry {
-            port: 8080,
-            open: true,
-            service: "http-alt".to_string(),
-            latency_ms: Some(2),
-            banner: Some("HTTP/1.1 200 OK | nginx".to_string()),
-        };
-        let json = serde_json::to_string(&entry).unwrap();
-        assert!(json.contains("\"open\":true"));
-        assert!(json.contains("\"service\":\"http-alt\""));
-        assert!(json.contains("\"banner\""));
+    fn a_mapped_loopback_address_is_still_this_computer() {
+        let p = Port::new("::ffff:127.0.0.1".parse().unwrap(), 1, None, None);
+        assert!(!p.beyond_this_computer);
+    }
+
+    #[test]
+    fn ranges() {
+        assert_eq!(parse_range("8000-9000"), Ok((8000, 9000)));
+        for bad in ["9000-8000", "0-10", "80", "1-70000", "a-b", ""] {
+            assert!(parse_range(bad).is_err(), "{bad}");
+        }
     }
 }

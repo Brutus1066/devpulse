@@ -1,9 +1,39 @@
 # Changelog
 
-All notable changes to DevPulse will be documented in this file.
+## [1.1.0] - 2026-12-24
 
-Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+**If you use `sweep` from 1.0.0, please update.** It went by folder names alone, so it could offer, and with `-y` delete, a folder of your own called `build`, `dist`, `target` or `.cache`.
+
+### Fixed
+
+- `sweep` only offers a folder when files in it or next to it prove that a tool made it, never one with files that git tracks, and checks again right before deleting. It also counted nested folders twice, stopped at the first folder it could not read, took a mistyped `--min-size` as 0, and reported success when a deletion failed.
+- `convert` printed a banner around the result, so `> file` gave a broken file. It now prints only the converted file.
+- `convert -o` replaced existing files without asking. It now needs `--force`.
+- `convert` turned TOML dates into an internal structure, lost values whose names clash in `.env`, and wrote `.env` values with spaces, `#` or line breaks unquoted. What a format cannot hold is now an error that names the place.
+- `env` showed passwords in proxy addresses. It guessed whether a file is ignored by git; now it asks git. RSA key sizes are read from the key instead of estimated.
+- `doctor` said npm was missing on Windows.
+- `ports` found nothing on Windows in languages other than English, and showed only one program when several share a port number.
+- `http` sent the wrong `Host` for ports other than 80 and 443, did not understand IPv6 addresses with a port, counted chunked bodies wrong, took a cut-off answer as complete, and gave wrong key sizes for certificates.
+- The dashboard contacted httpbin.org when you moved past the HTTP tab, and froze while working.
+- Text from servers and file names can no longer send control codes to your terminal.
+
+### Added
+
+- `http -L` follows redirects, without passing your headers on to other sites. The certificate, redirects and protective headers, until now only in the dashboard, are in the normal output and in the JSON.
+- `doctor --need git,node` fails when one of these is missing.
+- `env git` and `env ssh`. `ports` marks what other computers may reach.
+- Downloads for Linux and macOS on ARM, a Linux build that runs on any distribution, checksums, and installers.
+
+### Changed
+
+- Exit codes: 0 fine, 1 found something, 2 could not do it. Errors used to give 1.
+- `doctor`: a tool that is not installed has the status `missing` and is no failure, unless you name it with `--need`.
+- `http`: `-d` without `-X` sends a POST. Times in the JSON have a decimal. The letter grade for headers is gone: it asked for a header that browsers have dropped, and a grade says little about how safe a site is.
+- `ports --scan-range` uses the system's list instead of knocking on every port, so it takes a moment instead of minutes, and lists open ports only.
+- `ports --json`: `pid` and `process` are `null` when not visible.
+- `env`: an unknown section is an error. With a section, the JSON holds only that section.
+- `sweep` no longer offers `.cache`. `--json` cannot be combined with `-y`.
+- The libraries for YAML and secure connections were abandoned or had known flaws, and are replaced. Needs Rust 1.89 to build.
 
 ## [1.0.0] - 2025-07-26
 

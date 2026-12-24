@@ -1,223 +1,122 @@
-//! CLI argument definitions using clap derive macros.
-//!
-//! Defines the root Cli struct, all 5 subcommands, global flags (--json, --color),
-//! and a hidden completions subcommand for shell completion generation.
+//! The command line.
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use clap_complete::Shell;
 
-/// Color output mode for terminal rendering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ColorChoice {
-    /// Detect automatically based on terminal and NO_COLOR env var
-    Auto,
-    /// Always emit color codes
-    Always,
-    /// Never emit color codes
-    Never,
-}
+use crate::{convert, doctor, env, ports, sweep};
 
-/// devpulse — Take the pulse of your dev environment.
+/// Checks your dev machine. Without a command it opens a dashboard.
 ///
-/// A Swiss army knife for developer diagnostics: HTTP timing,
-/// build artifact cleanup, environment health checks, port
-/// scanning, and PATH analysis. All in one fast Rust binary.
+/// Exit codes: 0 fine, 1 found something (a failed check, or nothing on the port you
+/// asked about), 2 could not do it.
 #[derive(Parser, Debug)]
-#[command(
-    name = "devpulse",
-    version,
-    about = "Take the pulse of your dev environment"
-)]
-#[command(propagate_version = true, arg_required_else_help = false)]
-#[command(long_about = "devpulse — Developer diagnostics CLI\n\n\
-    A single binary with 6 subcommands:\n  \
-    http     HTTP request timing visualizer\n  \
-    sweep    Build artifact scanner & cleaner\n  \
-    doctor   Dev environment health checker\n  \
-    ports    Listening port inspector\n  \
-    env      Environment variable analyzer\n  \
-    convert  Config format converter\n\n\
-    All commands support --json for CI/scripting.\n\
-    Respects NO_COLOR environment variable.")]
+#[command(name = "devpulse", version)]
 pub struct Cli {
-    /// Subcommand to execute (optional — TUI launches if omitted)
     #[command(subcommand)]
-    pub command: Option<Commands>,
+    pub command: Option<Command>,
 
-    /// Output as JSON for scripting and CI pipelines
-    #[arg(
-        long,
-        global = true,
-        help = "Output as JSON for scripting and CI pipelines"
-    )]
+    /// Print JSON for scripts
+    #[arg(long, global = true)]
     pub json: bool,
 
-    /// Color output mode: auto, always, never
-    #[arg(
-        long,
-        global = true,
-        default_value = "auto",
-        help = "Color output: auto, always, never"
-    )]
-    pub color: ColorChoice,
+    /// Colours; NO_COLOR is respected
+    #[arg(long, global = true, value_name = "WHEN", default_value = "auto")]
+    pub color: clap::ColorChoice,
 }
 
-/// Available subcommands for devpulse.
 #[derive(Subcommand, Debug)]
-pub enum Commands {
-    /// HTTP request timing visualizer with colored phase breakdown
-    #[command(
-        long_about = "HTTP request timing visualizer with colored phase breakdown.\n\n\
-        Shows DNS lookup, TCP connection, TLS handshake, server processing,\n\
-        and content transfer times with colored bars and cumulative labels.\n\n\
-        Examples:\n  \
-        devpulse http https://httpbin.org/get\n  \
-        devpulse http -X POST -d '{\"key\":\"val\"}' https://api.example.com\n  \
-        devpulse http -H 'Authorization: Bearer tok' https://api.example.com"
-    )]
-    Http {
-        /// URL to request (http:// or https://)
-        #[arg(help = "URL to request (http:// or https://)")]
-        url: String,
-
-        /// HTTP method
-        #[arg(
-            short = 'X',
-            long,
-            default_value = "GET",
-            help = "HTTP method (GET, POST, PUT, DELETE, etc.)"
-        )]
-        method: String,
-
-        /// Headers in 'Key: Value' format (repeatable)
-        #[arg(
-            short = 'H',
-            long = "header",
-            help = "Header in 'Key: Value' format (repeatable)"
-        )]
-        headers: Vec<String>,
-
-        /// Request body data
-        #[arg(short = 'd', long = "data", help = "Request body data")]
-        data: Option<String>,
+pub enum Command {
+    /// Check Git, Node.js, Rust, Python, Docker, disk space and SSH keys
+    Doctor {
+        /// Fail when one of these is not installed, such as git,node
+        #[arg(long, value_delimiter = ',', value_name = "TOOLS")]
+        need: Vec<doctor::Tool>,
     },
 
-    /// Scan and clean build artifacts (node_modules, target, __pycache__, etc.)
-    #[command(
-        long_about = "Scan and clean build artifacts across all languages.\n\n\
-        Finds node_modules/, target/, __pycache__/, .venv/, .next/, .gradle/,\n\
-        and more. Shows sizes with color coding, supports selective deletion.\n\n\
-        Examples:\n  \
-        devpulse sweep\n  \
-        devpulse sweep ~/projects\n  \
-        devpulse sweep -y --min-size 100M ~/projects"
-    )]
-    Sweep {
-        /// Root directory to scan (defaults to current directory)
-        #[arg(help = "Root directory to scan (defaults to current directory)")]
-        path: Option<PathBuf>,
-
-        /// Delete all found artifacts without confirmation
-        #[arg(short = 'y', long, help = "Delete all without confirmation")]
-        yes: bool,
-
-        /// Minimum size filter (e.g., 1M, 500K, 2G)
-        #[arg(long, default_value = "1M", help = "Minimum size filter: 1M, 500K, 2G")]
-        min_size: String,
-    },
-
-    /// Check developer tool health (git, node, rust, python, docker)
-    #[command(long_about = "Check developer environment health.\n\n\
-        Runs checks for Git, Node.js, Rust, Python, Docker, disk space,\n\
-        and SSH keys. Shows pass/warn/fail status for each.\n\n\
-        Examples:\n  \
-        devpulse doctor\n  \
-        devpulse doctor --json")]
-    Doctor,
-
-    /// Show listening ports and their processes
-    #[command(long_about = "Show listening ports and their processes.\n\n\
-        Lists all TCP ports currently in LISTEN state with the process\n\
-        name and PID. Optionally filter to a specific port number.\n\n\
-        Examples:\n  \
-        devpulse ports\n  \
-        devpulse ports 3000\n  \
-        devpulse ports --json")]
+    /// Show which programs listen on which TCP ports
     Ports {
-        /// Filter to a specific port number
-        #[arg(help = "Filter to specific port number")]
+        /// Only this port; exits with 1 when nothing listens on it
+        #[arg(value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
 
-        /// Scan a custom port range (e.g., "1-1024" or "8000-9000")
-        #[arg(
-            long = "scan-range",
-            help = "Scan custom port range: START-END (e.g., 1-1024)"
-        )]
-        scan_range: Option<String>,
+        /// Only ports in this range, and connect to each to see what answers
+        #[arg(long, value_name = "FIRST-LAST", value_parser = ports::parse_range, conflicts_with = "port")]
+        scan_range: Option<(u16, u16)>,
     },
 
-    /// Inspect developer environment variables and PATH
-    #[command(long_about = "Inspect developer environment variables and PATH.\n\n\
-        Analyzes PATH entries (missing dirs, duplicates, tool locations),\n\
-        shows dev tool variables, proxy settings, and CI detection.\n\n\
-        Examples:\n  \
-        devpulse env\n  \
-        devpulse env path\n  \
-        devpulse env proxy\n  \
-        devpulse env --json")]
+    /// Show PATH, developer variables, proxy, .env files, git settings and SSH keys
     Env {
-        /// Filter section: 'path', 'proxy', 'ci', or a regex pattern
-        #[arg(help = "Filter: 'path', 'proxy', 'ci', or regex pattern")]
-        filter: Option<String>,
+        /// Only this section
+        section: Option<env::Section>,
     },
 
-    /// Convert config files between JSON, YAML, TOML, and .env formats
-    #[command(
-        long_about = "Convert config files between JSON, YAML, TOML, and .env formats.\n\n\
-        Reads a config file, detects the input format (by extension or --from flag),\n\
-        and converts it to the target format.  Dot-flattening is used for .env output.\n\n\
-        Examples:\n  \
-        devpulse convert config.json --to yaml\n  \
-        devpulse convert settings.yaml --to toml\n  \
-        devpulse convert .env --to json\n  \
-        devpulse convert data.toml --to env -o .env.local"
-    )]
+    /// Find build leftovers that can be made again, and delete the ones you pick
+    #[command(long_about = "Find build leftovers that can be made again, and delete the ones \
+        you pick.\n\nA folder is only offered when files in it or next to it show which tool \
+        made it, such as Cargo.toml next to target. Folders with files that git tracks are \
+        never offered. Nothing is deleted until you choose.")]
+    Sweep {
+        /// Where to look
+        #[arg(default_value = ".")]
+        path: PathBuf,
+
+        /// Delete everything offered without asking
+        #[arg(short, long, conflicts_with = "json")]
+        yes: bool,
+
+        /// Leave out smaller ones, such as 500K or 2G
+        #[arg(long, value_name = "SIZE", default_value = "1M", value_parser = sweep::parse_size)]
+        min_size: u64,
+    },
+
+    /// Time one HTTP request, step by step
+    Http {
+        /// Address, with http:// or https://
+        url: String,
+
+        /// GET, or POST with --data, unless you say otherwise
+        #[arg(short = 'X', long)]
+        method: Option<String>,
+
+        /// Send a header, such as 'Accept: text/html' (repeatable)
+        #[arg(short = 'H', long = "header", value_name = "HEADER")]
+        headers: Vec<String>,
+
+        /// Send this as the body
+        #[arg(short, long)]
+        data: Option<String>,
+
+        /// Follow redirects
+        #[arg(short = 'L', long)]
+        follow: bool,
+    },
+
+    /// Convert a config file between JSON, YAML, TOML and .env
     Convert {
-        /// Input config file path
-        #[arg(help = "Input config file (json, yaml, toml, or .env)")]
-        input: String,
+        input: PathBuf,
 
-        /// Target output format
-        #[arg(long, help = "Target format: json, yaml, toml, env")]
-        to: String,
+        /// Format to make
+        #[arg(long)]
+        to: convert::Format,
 
-        /// Override input format detection
-        #[arg(long, help = "Source format (auto-detected from extension if omitted)")]
-        from: Option<String>,
+        /// Format of the input, when its name does not say
+        #[arg(long)]
+        from: Option<convert::Format>,
 
-        /// Write output to a file instead of stdout
-        #[arg(short = 'o', long = "output", help = "Write output to file instead of stdout")]
-        output: Option<String>,
+        /// Write to a new file instead of the terminal
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+
+        /// Replace the output file when it exists
+        #[arg(long, requires = "output")]
+        force: bool,
     },
 
-    /// Generate shell completions (hidden from help)
-    #[command(hide = true)]
-    Completions {
-        /// Shell to generate completions for
-        #[arg(help = "Shell: bash, zsh, fish, powershell, elvish")]
-        shell: Shell,
-    },
-}
+    /// Open the dashboard
+    Tui,
 
-#[cfg(test)]
-mod tests {
-    use clap::CommandFactory;
-
-    /// Verify CLI structure is valid (catches clap misconfigurations at test time).
-    #[test]
-    fn verify_cli() {
-        super::Cli::command().debug_assert();
-    }
+    /// Print completions for your shell
+    Completions { shell: Shell },
 }

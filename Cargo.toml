@@ -1,44 +1,44 @@
 [package]
 name = "devpulse"
-version = "1.0.0"
-edition = "2021"
+version = "1.1.0"
+edition = "2024"
+rust-version = "1.89"
 authors = ["LazyFrog <support@kindware.dev>"]
 license = "MIT"
-description = "Developer diagnostics: HTTP timing, build artifact cleanup, environment health checks, port scanning, PATH analysis, and config format conversion"
+description = "Checks your dev machine: tools, listening ports, PATH, HTTP timing, build leftovers and config files."
 repository = "https://github.com/Brutus1066/devpulse"
-homepage = "https://kindware.dev"
-documentation = "https://github.com/Brutus1066/devpulse#readme"
+homepage = "https://kindware.dev/apps/devpulse/"
 readme = "README.md"
-keywords = ["http", "timing", "cleanup", "cli", "developer-tools"]
-categories = ["command-line-utilities", "development-tools", "web-programming::http-client"]
-exclude = [".github/*", "CLAUDE.md", ".memory/*"]
+keywords = ["developer-tools", "http", "ports", "cleanup", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+# Only these go to crates.io.
+include = ["/src", "/tests", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 
 [dependencies]
-clap = { version = "4.4", features = ["derive"] }
-clap_complete = "4.4"
-thiserror = "1.0"
-colored = "2.1"
+anstream = "1.0.1"
+anstyle = "1.0.15"
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+clap_complete = "4.6"
+data-encoding = "2.9"
+ratatui = "0.30.2"
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde-saphyr = "3.1.0"
+serde_json = "1.0.157"
+sysinfo = { version = "0.40.5", default-features = false, features = ["disk", "system"] }
+toml = { version = "1.2.3", features = ["preserve_order"] }
+unicode-width = "0.2"
+url = "2.5"
 walkdir = "2.5"
-native-tls = "0.2"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sysinfo = "0.32"
-wild = "2"
-ratatui = "0.29"
-crossterm = "0.28"
-rayon = "1.10"
-x509-parser = "0.16"
-toml = "0.8"
-serde_yml = "0.0.12"
+x509-parser = "0.18.1"
 
 [dev-dependencies]
-tempfile = "3.10"
-
-[[bin]]
-name = "devpulse"
-path = "src/main.rs"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tempfile = "3.27.0"
 
 [profile.release]
 lto = true
-strip = true
 codegen-units = 1
+strip = true

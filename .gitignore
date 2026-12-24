@@ -1,42 +1,5 @@
-# Rust build artifacts
-/target/
-**/*.rs.bk
-
-# Agent build instructions (not for public repo)
-CLAUDE.md
-
-# IDE & editor
-.idea/
-.vscode/
-.memory/
-*.swp
-*.swo
-*~
-
-# Temp & backup
-*.bak
-*.old
-*.tmp
-*.log
-
-# Environment & secrets
+/target
 .env
-.env.local
-.env.production
-.env.*.local
-
-# OS generated
-.DS_Store
-Thumbs.db
-desktop.ini
-ehthumbs.db
-
-# Private / AI instruction files
+.env.*
 CLAUDE.md
-
-# Debug symbols
-*.pdb
-
-# Distribution / release artifacts
-/dist/
-SHA256SUMS.txt
+.claude/
