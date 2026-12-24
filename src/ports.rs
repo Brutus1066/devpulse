@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -84,6 +84,7 @@ mod system {
     use super::*;
     use crate::run;
     use anyhow::{Context, bail};
+    use std::net::SocketAddr;
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
     pub fn list() -> Result<Vec<Port>> {
@@ -94,7 +95,7 @@ mod system {
             Ok(out) if out.ok() => out,
             _ => bail!("netstat did not answer"),
         };
-        let mut system = System::new().context("cannot list the running programs")?;
+        let mut system = System::new();
         system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
         let name = |pid: u32| match pid {
             0 => None,
@@ -140,6 +141,7 @@ mod system {
     use anyhow::Context;
     use std::collections::HashMap;
     use std::fs;
+    use std::net::SocketAddr;
 
     pub fn list() -> Result<Vec<Port>> {
         let v4 = fs::read_to_string("/proc/net/tcp").context("cannot read /proc/net/tcp")?;

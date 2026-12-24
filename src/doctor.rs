@@ -137,11 +137,7 @@ fn check_docker() -> Check {
 fn check_disk() -> Check {
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let here = std::env::current_dir().unwrap_or_default();
-    let disk = disks
-        .iter()
-        .flat_map(|disks| disks.iter())
-        .filter(|d| here.starts_with(d.mount_point()))
-        .max_by_key(|d| d.mount_point().as_os_str().len());
+    let disk = disks.iter().filter(|d| here.starts_with(d.mount_point())).max_by_key(|d| d.mount_point().as_os_str().len());
     let Some(disk) = disk else {
         return check("Disk", Status::Warn, None, "could not tell how much space is free here");
     };
